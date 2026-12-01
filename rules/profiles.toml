@@ -1,0 +1,5 @@
+active_profile = "economy"
+budget_bytes = 6144
+max_expanded_lines = 45
+min_prompt_chars_for_contract = 240
+contract_header = "[CONTRACT: concise, cite file:line, no filler]"
