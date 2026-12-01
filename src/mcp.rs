@@ -1,12 +1,13 @@
+use std::fs;
 use std::io::{self, BufRead, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use serde_json::{json, Value};
 
 use crate::context::{expand_file, load_profile, log_restore_metric, prepare};
 use crate::stages::restore::RestoreStage;
-use crate::types::{Ctx, Intent, Result, TaskKind};
+use crate::types::{Ctx, Intent, Result, RunMetric, TaskKind};
 
 pub fn run_stdio_server(default_workspace: PathBuf, rules_dir: PathBuf) -> Result<()> {
     let stdin = io::stdin();
@@ -94,9 +95,20 @@ fn tool_schemas() -> Value {
                 "type": "object",
                 "properties": {
                     "text": { "type": "string" },
-                    "placeholders": { "type": "object" }
+                    "placeholders": { "type": "object" },
+                    "workspace": { "type": "string" }
                 },
                 "required": ["text", "placeholders"]
+            }
+        },
+        {
+            "name": "pctx_stats",
+            "description": "Return aggregated token/byte savings and latency stats from runs/metrics.jsonl.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "workspace": { "type": "string" }
+                }
             }
         }
     ])
@@ -155,10 +167,98 @@ fn dispatch_tool(name: &str, args: &Value, default_ws: &PathBuf, rules_dir: &Pat
             );
             text_result(&restored)
         }
+        "pctx_stats" => text_result(&compute_stats_json(&ws)),
         _ => text_result("unknown tool"),
     }
 }
 
+pub fn compute_stats_json(ws: &Path) -> String {
+    let path = ws.join("runs").join("metrics.jsonl");
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return json!({
+            "workspace": ws.display().to_string(),
+            "total_runs": 0,
+            "avg_saved_pct": 0.0,
+            "total_bytes_saved": 0u64,
+            "est_tokens_saved": 0u64,
+            "avg_duration_ms": 0.0
+        })
+        .to_string();
+    };
+    let mut total_runs = 0u64;
+    let mut sum_saved_pct = 0.0f64;
+    let mut total_bytes_saved = 0u64;
+    let mut sum_duration_ms = 0u128;
+    for line in raw.lines() {
+        if let Ok(m) = serde_json::from_str::<RunMetric>(line) {
+            total_runs += 1;
+            sum_saved_pct += m.saved_pct;
+            sum_duration_ms += m.duration_ms;
+            let baseline = (m.total_repo_bytes + m.raw_bytes) as u64;
+            let sent = (m.refined_bytes + m.context_bytes) as u64;
+            total_bytes_saved += baseline.saturating_sub(sent);
+        }
+    }
+    let avg_saved_pct = if total_runs > 0 {
+        sum_saved_pct / total_runs as f64
+    } else {
+        0.0
+    };
+    let avg_duration_ms = if total_runs > 0 {
+        sum_duration_ms as f64 / total_runs as f64
+    } else {
+        0.0
+    };
+    json!({
+        "workspace": ws.display().to_string(),
+        "total_runs": total_runs,
+        "avg_saved_pct": (avg_saved_pct * 100.0).round() / 100.0,
+        "total_bytes_saved": total_bytes_saved,
+        "est_tokens_saved": total_bytes_saved / 4,
+        "avg_duration_ms": (avg_duration_ms * 100.0).round() / 100.0
+    })
+    .to_string()
+}
+
 fn text_result(s: &str) -> Value {
     json!({ "content": [{ "type": "text", "text": s }] })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn mcp_restore_logs_to_target_workspace_and_stats_reads_it() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let ws = std::env::temp_dir().join(format!("pctx_mcp_test_{nanos}"));
+        let rules = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("rules");
+        fs::create_dir_all(&ws).unwrap();
+
+        let args = json!({
+            "text": "token=@E1@",
+            "placeholders": { "@E1@": "sk-1234567890" },
+            "workspace": ws.display().to_string()
+        });
+        let res = dispatch_tool("pctx_restore", &args, &PathBuf::from("."), &rules);
+        let txt = res["content"][0]["text"].as_str().unwrap();
+        assert_eq!(txt, "token=sk-1234567890");
+        assert!(ws.join("runs").join("metrics.jsonl").exists());
+
+        let stats_res = dispatch_tool(
+            "pctx_stats",
+            &json!({ "workspace": ws.display().to_string() }),
+            &PathBuf::from("."),
+            &rules,
+        );
+        let stats: Value =
+            serde_json::from_str(stats_res["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(stats["total_runs"], 1);
+
+        let _ = fs::remove_dir_all(&ws);
+    }
 }

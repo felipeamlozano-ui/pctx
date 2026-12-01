@@ -1,12 +1,23 @@
 ---
 name: pctx
-description: Refine user prompts, redact secrets, and load workspace context on demand via the pctx MCP server to minimize token usage.
+description: Autonomous context & token optimizer. When /pctx is invoked, automatically refines prompts, redacts secrets, indexes symbols, expands slices on demand, restores placeholders, and reports savings.
 ---
 
-# pctx — Context & Token Optimizer
+# pctx — Autonomous Context & Token Optimizer
 
-When this skill is active:
-1. Call `pctx_prepare(prompt, workspace)` once with the user's prompt and current workspace path.
-2. Work strictly from the returned `refined_prompt`, `facts`, and symbol `index` (do **not** read entire files upfront).
-3. Whenever you need implementation details for a specific file/symbol, call `pctx_expand(path, start_line, max_lines)`.
-4. Before delivering your final answer, if `placeholders` is non-empty, call `pctx_restore(text, placeholders)`.
+Whenever `/pctx` is invoked on any project, execute this pipeline **automatically** without asking the user for paths or extra steps:
+
+1. **Detect workspace**: Use the active workspace root (or current working directory `.`).
+2. **Prepare immediately (before reading any project files)**:
+   - Prefer MCP tool `pctx_prepare(prompt, workspace)`.
+   - If the `pctx` MCP server is not loaded in the current session, immediately run via shell:
+     `pctx --workspace "<workspace>" prepare "<prompt>"`
+3. **Navigate strictly via the symbol index**:
+   - Use `refined_prompt`, `facts`, and `index` (`@L<line>`) returned by `pctx_prepare`.
+   - Do **not** read entire files upfront with `read_file` or `cat`.
+4. **Expand slices on demand**:
+   - Whenever you need implementation details for a symbol or file, call `pctx_expand(path, start_line, max_lines, workspace)` (or `pctx --workspace "<workspace>" expand <path> --start <line> --lines <n>`).
+5. **Restore secrets before answering**:
+   - If `placeholders` from step 2 is non-empty, call `pctx_restore(text, placeholders, workspace)` before delivering the final answer.
+6. **Report telemetry concisely**:
+   - End with a single compact line showing the real savings from `pctx_prepare` (or `pctx_stats(workspace)`), e.g. `pctx: saved 99.96% (5.9 KB / 16.6 MB) in 98 ms`.

@@ -32,16 +32,11 @@ try {
     Pop-Location
 }
 
-Copy-Item -Force (Join-Path $SrcDir "target\release\pctx.exe") (Join-Path $BinDir "pctx.exe")
+$BinExe = Join-Path $BinDir "pctx.exe"
+Copy-Item -Force (Join-Path $SrcDir "target\release\pctx.exe") $BinExe
 Copy-Item -Recurse -Force (Join-Path $SrcDir "rules") (Join-Path $InstallRoot "rules")
 
-$SkillSrc = Join-Path $SrcDir "skills\pctx"
-$SkillDst = Join-Path $env:USERPROFILE ".gemini\antigravity\skills\pctx"
-if (Test-Path $SkillSrc) {
-    New-Item -ItemType Directory -Force -Path $SkillDst | Out-Null
-    Copy-Item -Recurse -Force "$SkillSrc\*" $SkillDst
-    Write-Host "[pctx] Skill pctx instalada em $SkillDst" -ForegroundColor Green
-}
+& $BinExe --rules (Join-Path $InstallRoot "rules") setup
 
 $UserPath = [Environment]::GetEnvironmentVariable("Path", "User")
 if ($UserPath -notlike "*$BinDir*") {

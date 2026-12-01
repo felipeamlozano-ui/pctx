@@ -1,11 +1,15 @@
-use std::path::PathBuf;
+use std::fs;
+use std::path::{Path, PathBuf};
 
 use clap::{Parser, Subcommand};
+use serde_json::{json, Value};
 
 use pctx::context::{expand_file, load_profile, prepare};
 use pctx::mcp::run_stdio_server;
 use pctx::types::Ctx;
 use pctx::web::serve_panel;
+
+const EMBEDDED_SKILL: &str = include_str!("../skills/pctx/SKILL.md");
 
 #[derive(Parser)]
 #[command(name = "pctx", about = "Context & token optimization core")]
@@ -36,6 +40,10 @@ enum Command {
     Panel {
         #[arg(long, default_value_t = 7878)]
         port: u16,
+    },
+    Setup {
+        #[arg(long)]
+        auto_rule: bool,
     },
 }
 
@@ -70,5 +78,130 @@ async fn main() {
                 .await
                 .expect("panel failed");
         }
+        Command::Setup { auto_rule } => {
+            run_setup(&rules_dir, auto_rule);
+        }
+    }
+}
+
+fn user_home() -> PathBuf {
+    std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+fn merge_mcp_config(existing_raw: &str, bin_path: &Path, rules_path: &Path) -> String {
+    let mut root: Value = if existing_raw.trim().is_empty() {
+        json!({})
+    } else {
+        serde_json::from_str(existing_raw).unwrap_or_else(|_| json!({}))
+    };
+    if !root.is_object() {
+        root = json!({});
+    }
+    let obj = root.as_object_mut().expect("object");
+    let servers = obj
+        .entry("mcpServers")
+        .or_insert_with(|| json!({}));
+    if !servers.is_object() {
+        *servers = json!({});
+    }
+    servers.as_object_mut().expect("servers object").insert(
+        "pctx".to_string(),
+        json!({
+            "command": bin_path.display().to_string(),
+            "args": [
+                "--rules",
+                rules_path.display().to_string(),
+                "serve-mcp"
+            ]
+        }),
+    );
+    serde_json::to_string_pretty(&root).unwrap_or_else(|_| "{}".to_string()) + "\n"
+}
+
+fn run_setup(rules_dir: &Path, auto_rule: bool) {
+    let home = user_home();
+    let pctx_root = home.join(".pctx");
+    let bin_dir = pctx_root.join("bin");
+    let rules_dst = pctx_root.join("rules");
+    fs::create_dir_all(&bin_dir).expect("create ~/.pctx/bin");
+    fs::create_dir_all(&rules_dst).expect("create ~/.pctx/rules");
+
+    let exe_name = if cfg!(windows) { "pctx.exe" } else { "pctx" };
+    let bin_dst = bin_dir.join(exe_name);
+    if let Ok(cur_exe) = std::env::current_exe() {
+        if cur_exe != bin_dst {
+            let _ = fs::copy(&cur_exe, &bin_dst);
+        }
+    }
+
+    if rules_dir != rules_dst {
+        if let Ok(entries) = fs::read_dir(rules_dir) {
+            for e in entries.flatten() {
+                let p = e.path();
+                if p.is_file() {
+                    if let Some(name) = p.file_name() {
+                        let _ = fs::copy(&p, rules_dst.join(name));
+                    }
+                }
+            }
+        }
+    }
+
+    let agy_cfg = home.join(".gemini").join("config");
+    let skill_dir = agy_cfg.join("skills").join("pctx");
+    fs::create_dir_all(&skill_dir).expect("create skill dir");
+    fs::write(skill_dir.join("SKILL.md"), EMBEDDED_SKILL).expect("write SKILL.md");
+
+    let mcp_path = agy_cfg.join("mcp_config.json");
+    let existing_mcp = fs::read_to_string(&mcp_path).unwrap_or_default();
+    let merged_mcp = merge_mcp_config(&existing_mcp, &bin_dst, &rules_dst);
+    fs::write(&mcp_path, merged_mcp).expect("write mcp_config.json");
+
+    if auto_rule {
+        let gemini_md = agy_cfg.join("GEMINI.md");
+        let existing = fs::read_to_string(&gemini_md).unwrap_or_default();
+        let block = "<!-- pctx:auto-start -->\nWhen exploring or modifying any repository on this machine, invoke the `pctx` workflow (`pctx_prepare` -> `pctx_expand` -> `pctx_restore`) before reading full files.\n<!-- pctx:auto-end -->\n";
+        if !existing.contains("<!-- pctx:auto-start -->") {
+            let updated = if existing.is_empty() {
+                block.to_string()
+            } else {
+                format!("{existing}\n{block}")
+            };
+            fs::write(&gemini_md, updated).expect("write GEMINI.md");
+        }
+    }
+
+    println!("pctx setup complete:");
+    println!("  binary : {}", bin_dst.display());
+    println!("  rules  : {}", rules_dst.display());
+    println!("  skill  : {}", skill_dir.join("SKILL.md").display());
+    println!("  mcp    : {}", mcp_path.display());
+    if auto_rule {
+        println!("  rule   : {}", agy_cfg.join("GEMINI.md").display());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merge_mcp_config_preserves_existing_servers() {
+        let existing = r#"{
+  "mcpServers": {
+    "context7": { "command": "npx", "args": ["-y", "context7"] }
+  }
+}"#;
+        let out = merge_mcp_config(
+            existing,
+            Path::new("/home/u/.pctx/bin/pctx"),
+            Path::new("/home/u/.pctx/rules"),
+        );
+        let v: Value = serde_json::from_str(&out).unwrap();
+        assert!(v["mcpServers"]["context7"].is_object());
+        assert_eq!(v["mcpServers"]["pctx"]["args"][2], "serve-mcp");
     }
 }
