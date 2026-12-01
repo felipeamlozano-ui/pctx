@@ -110,7 +110,7 @@ irm https://raw.githubusercontent.com/felipeamlozano-ui/pctx/main/install.ps1 | 
 curl -fsSL https://raw.githubusercontent.com/felipeamlozano-ui/pctx/main/install.sh | bash
 ```
 
-O instalador clona o repositório em `~/.pctx/src`, compila o binário `--release` com `opt-level = 3` e `lto = "thin"`, instala `pctx` em `~/.pctx/bin`, copia as regras padrão (`rules/`) e instala a skill `pctx-economy` em `~/.gemini/antigravity/skills/pctx-economy`.
+O instalador clona o repositório em `~/.pctx/src`, compila o binário `--release` com `opt-level = 3` e `lto = "thin"`, instala `pctx` em `~/.pctx/bin`, copia as regras padrão (`rules/`) e instala a skill `pctx` em `~/.gemini/antigravity/skills/pctx`.
 
 ---
 
@@ -122,7 +122,7 @@ Copie e cole este prompt diretamente no seu agente (Antigravity, Claude Code, Cu
 Instale o otimizador de contexto `pctx` a partir de https://github.com/felipeamlozano-ui/pctx:
 1. Clone o repositorio em ~/.pctx/src (ou atualize se ja existir) e compile com `cargo build --release`.
 2. Copie o binario para ~/.pctx/bin e adicione ao PATH.
-3. Instale a skill `skills/pctx-economy` em ~/.gemini/antigravity/skills/pctx-economy.
+3. Instale a skill `skills/pctx` em ~/.gemini/antigravity/skills/pctx.
 4. Configure o servidor MCP apontando para `pctx --workspace <WORKSPACE_ATUAL> serve-mcp`.
 5. Valide rodando `pctx --workspace <WORKSPACE_ATUAL> prepare "Resumo da arquitetura"` e informe a URL do painel web (`pctx --workspace <WORKSPACE_ATUAL> panel --port 7878`).
 ```
@@ -181,7 +181,7 @@ pctx/
 │   ├── entities.toml           # Padroes de segredos/entidades (@Ek@)
 │   ├── filler.toml             # Frases de preenchimento PT/EN
 │   └── profiles.toml           # Perfis (economy, strict) e budget_bytes
-├── skills/pctx-economy/        # Skill pronta para integracao com agentes
+├── skills/pctx/                # Skill pronta para integracao com agentes
 ├── src/
 │   ├── main.rs / lib.rs        # CLI e exportacoes do nucleo
 │   ├── compiler.rs             # Executor sequencial de estagios

@@ -24,12 +24,12 @@ cp "${SRC_DIR}/target/release/pctx" "${BIN_DIR}/pctx"
 chmod +x "${BIN_DIR}/pctx"
 rm -rf "${INSTALL_ROOT}/rules" && cp -R "${SRC_DIR}/rules" "${INSTALL_ROOT}/rules"
 
-SKILL_SRC="${SRC_DIR}/skills/pctx-economy"
-SKILL_DST="${HOME}/.gemini/antigravity/skills/pctx-economy"
+SKILL_SRC="${SRC_DIR}/skills/pctx"
+SKILL_DST="${HOME}/.gemini/antigravity/skills/pctx"
 if [ -d "${SKILL_SRC}" ]; then
   mkdir -p "${SKILL_DST}"
   cp -R "${SKILL_SRC}/." "${SKILL_DST}/"
-  echo "[pctx] Skill pctx-economy instalada em ${SKILL_DST}"
+  echo "[pctx] Skill pctx instalada em ${SKILL_DST}"
 fi
 
 echo "[pctx] Concluido! Adicione ${BIN_DIR} ao PATH se necessario:"
