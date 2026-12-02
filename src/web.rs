@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::{
-    extract::State,
+    extract::{Query, State},
     http::StatusCode,
     response::{Html, IntoResponse},
     routing::{get, post},
@@ -11,7 +11,8 @@ use axum::{
 };
 use serde::Deserialize;
 
-use crate::context::{load_profile, prepare};
+use crate::context::{compile_workspace_handoff, load_profile, load_session_history, prepare};
+use crate::core::math::{ContextScorer, OptimalHorizonSolver, ScorerConfig};
 use crate::types::{Ctx, Result, RunMetric};
 
 #[derive(Clone)]
@@ -41,6 +42,8 @@ pub async fn serve_panel(workspace: PathBuf, rules_dir: PathBuf, port: u16) -> R
         .route("/", get(index_html))
         .route("/api/metrics", get(get_metrics))
         .route("/api/dashboard", get(get_dashboard))
+        .route("/api/session", get(get_session))
+        .route("/api/handoff", post(post_handoff))
         .route("/api/run", post(post_run))
         .route("/api/rules", get(get_rules).post(post_rules))
         .with_state(state);
@@ -56,7 +59,7 @@ async fn index_html() -> Html<&'static str> {
     Html(PANEL_HTML)
 }
 
-fn read_runs(workspace: &PathBuf) -> Vec<RunMetric> {
+fn read_runs(workspace: &std::path::Path) -> Vec<RunMetric> {
     let path = workspace.join("runs").join("metrics.jsonl");
     let raw = fs::read_to_string(path).unwrap_or_default();
     raw.lines()
@@ -64,25 +67,92 @@ fn read_runs(workspace: &PathBuf) -> Vec<RunMetric> {
         .collect()
 }
 
-async fn get_metrics(State(st): State<Arc<AppState>>) -> Json<Vec<RunMetric>> {
-    Json(read_runs(&st.workspace))
+#[derive(Deserialize, Default)]
+struct WsQuery {
+    workspace: Option<PathBuf>,
 }
 
-async fn get_dashboard(State(st): State<Arc<AppState>>) -> Json<serde_json::Value> {
-    let runs = read_runs(&st.workspace);
+async fn get_metrics(
+    State(st): State<Arc<AppState>>,
+    Query(q): Query<WsQuery>,
+) -> Json<Vec<RunMetric>> {
+    let ws = q.workspace.as_deref().unwrap_or(&st.workspace);
+    Json(read_runs(ws))
+}
+
+async fn get_dashboard(
+    State(st): State<Arc<AppState>>,
+    Query(q): Query<WsQuery>,
+) -> Json<serde_json::Value> {
+    let ws = q.workspace.as_deref().unwrap_or(&st.workspace);
+    let runs = read_runs(ws);
     let profile = load_profile(&st.rules_dir);
-    let ws_name = st
-        .workspace
+    let session_health = compute_session_health(ws);
+    let ws_name = ws
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("workspace");
     Json(serde_json::json!({
-        "workspace": st.workspace.to_string_lossy(),
+        "workspace": ws.to_string_lossy(),
         "workspace_name": ws_name,
         "rules_dir": st.rules_dir.to_string_lossy(),
         "profile": profile,
         "runs": runs,
+        "session_health": session_health,
     }))
+}
+
+fn compute_session_health(workspace: &std::path::Path) -> serde_json::Value {
+    let history = load_session_history(workspace);
+    if history.is_empty() {
+        return serde_json::json!(null);
+    }
+    let cfg = ScorerConfig::default();
+    let scorer = ContextScorer::new(cfg.clone());
+    let solver = OptimalHorizonSolver::new(cfg);
+    let breakdowns = scorer.evaluate_series(&history);
+    let out = solver.solve(&history, &breakdowns);
+    serde_json::json!({
+        "breakdown": breakdowns.last(),
+        "solver": out,
+    })
+}
+
+async fn get_session(
+    State(st): State<Arc<AppState>>,
+    Query(q): Query<WsQuery>,
+) -> Json<serde_json::Value> {
+    let ws = q.workspace.as_deref().unwrap_or(&st.workspace);
+    Json(compute_session_health(ws))
+}
+
+#[derive(Deserialize)]
+struct HandoffReq {
+    #[serde(default = "default_next")]
+    next_step: String,
+    #[serde(default = "default_max_tokens")]
+    max_tokens: usize,
+}
+
+fn default_next() -> String {
+    "Continue next task".to_string()
+}
+
+fn default_max_tokens() -> usize {
+    1500
+}
+
+async fn post_handoff(
+    State(st): State<Arc<AppState>>,
+    Json(body): Json<HandoffReq>,
+) -> impl IntoResponse {
+    match compile_workspace_handoff(&st.workspace, &body.next_step, body.max_tokens) {
+        Ok(art) => (StatusCode::OK, Json(serde_json::json!({ "ok": true, "handoff": art }))),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "ok": false, "error": e.to_string() })),
+        ),
+    }
 }
 
 async fn post_run(

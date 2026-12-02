@@ -1,23 +1,22 @@
 ---
 name: pctx
-description: Autonomous context & token optimizer. When /pctx is invoked, automatically refines prompts, redacts secrets, indexes symbols, expands slices on demand, restores placeholders, and reports savings.
+description: Autonomous context & token optimizer unified with /token-economy. Refines prompts, redacts secrets, skeletonizes ASTs, monitors N* session health, compiles zero-loss handoffs, and reports savings.
 ---
 
-# pctx — Autonomous Context & Token Optimizer
+# pctx + /token-economy — Autonomous Context & Session Optimizer
 
-Whenever `/pctx` is invoked on any project, execute this pipeline **automatically** without asking the user for paths or extra steps:
+Whenever `/pctx` (or `/token-economy`) is invoked on any project, execute this pipeline **automatically**:
 
-1. **Detect workspace**: Use the active workspace root (or current working directory `.`).
-2. **Prepare immediately (before reading any project files)**:
-   - Prefer MCP tool `pctx_prepare(prompt, workspace)`.
-   - If the `pctx` MCP server is not loaded in the current session, immediately run via shell:
-     `pctx --workspace "<workspace>" prepare "<prompt>"`
-3. **Navigate strictly via the symbol index**:
-   - Use `refined_prompt`, `facts`, and `index` (`@L<line>`) returned by `pctx_prepare`.
-   - Do **not** read entire files upfront with `read_file` or `cat`.
-4. **Expand slices on demand**:
-   - Whenever you need implementation details for a symbol or file, call `pctx_expand(path, start_line, max_lines, workspace)` (or `pctx --workspace "<workspace>" expand <path> --start <line> --lines <n>`).
+1. **Detect workspace**: Use the active workspace root (or `.`).
+2. **Prepare immediately (before reading full files)**:
+   - Call MCP `pctx_prepare(prompt, workspace)` (or `pctx --workspace "<workspace>" prepare "<prompt>"`).
+   - Use `refined_prompt`, `facts`, and `index` (`@L<line>`). Never read entire files upfront when a skeleton or line slice suffices.
+3. **Expand slices on demand**:
+   - Call `pctx_expand(path, start_line, max_lines, workspace)` for targeted implementation lines.
+4. **Monitor session health ($H(t)$ & $N^*$)**:
+   - Periodically call `pctx_session_tick(workspace, t_used, t_stale, active_files, diagnostics)`.
+   - If `recommendation.action == "prepare_handoff"` or `"reset_now"`, call `pctx_handoff(workspace, next_step)` to compile a deterministic zero-loss State Snapshot (~800–1,500 tokens) before starting a fresh session.
 5. **Restore secrets before answering**:
-   - If `placeholders` from step 2 is non-empty, call `pctx_restore(text, placeholders, workspace)` before delivering the final answer.
+   - If `placeholders` is non-empty, call `pctx_restore(text, placeholders, workspace)` before delivering the final answer.
 6. **Report telemetry concisely**:
-   - End with a single compact line showing the real savings from `pctx_prepare` (or `pctx_stats(workspace)`), e.g. `pctx: saved 99.96% (5.9 KB / 16.6 MB) in 98 ms`.
+   - End with one compact line: `pctx: saved <pct>% | KV-hit <ratio> | H=<health> N*=<n_star>`.

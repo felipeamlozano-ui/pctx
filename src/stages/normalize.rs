@@ -16,7 +16,8 @@ struct FillerRules {
 
 static SPAN_RE: OnceLock<Regex> = OnceLock::new();
 static WS_RE: OnceLock<Regex> = OnceLock::new();
-static FILLER_CACHE: OnceLock<Mutex<HashMap<PathBuf, (u128, u64, Option<Regex>)>>> = OnceLock::new();
+type FillerCacheMap = HashMap<PathBuf, (u128, u64, Option<Regex>)>;
+static FILLER_CACHE: OnceLock<Mutex<FillerCacheMap>> = OnceLock::new();
 
 fn file_stamp(path: &Path) -> Option<(u128, u64)> {
     let meta = fs::metadata(path).ok()?;
@@ -56,7 +57,7 @@ impl NormalizeStage {
                 .map(|p| regex::escape(&p))
                 .collect();
             // Sort longest first so multi-word phrases match before shorter sub-phrases.
-            alts.sort_by(|a, b| b.len().cmp(&a.len()));
+            alts.sort_by_key(|a| std::cmp::Reverse(a.len()));
             if alts.is_empty() {
                 None
             } else {

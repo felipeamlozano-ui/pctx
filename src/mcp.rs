@@ -5,7 +5,11 @@ use std::time::Instant;
 
 use serde_json::{json, Value};
 
-use crate::context::{expand_file, load_profile, log_restore_metric, prepare};
+use crate::context::{
+    compile_workspace_handoff, expand_file, load_profile, log_restore_metric, prepare,
+    record_session_turn,
+};
+use crate::core::math::TurnTelemetry;
 use crate::stages::restore::RestoreStage;
 use crate::types::{Ctx, Intent, Result, RunMetric, TaskKind};
 
@@ -110,23 +114,53 @@ fn tool_schemas() -> Value {
                     "workspace": { "type": "string" }
                 }
             }
+        },
+        {
+            "name": "pctx_session_tick",
+            "description": "Record turn telemetry, compute context health H(t) and optimal renewal horizon N*.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "workspace": { "type": "string" },
+                    "t_used": { "type": "integer" },
+                    "t_stale": { "type": "integer" },
+                    "active_files": { "type": "array", "items": { "type": "string" } },
+                    "ast_symbols": { "type": "array", "items": { "type": "string" } },
+                    "lexical_terms": { "type": "array", "items": { "type": "string" } },
+                    "diagnostics": { "type": "array", "items": { "type": "string" } },
+                    "is_short_corrective": { "type": "boolean" }
+                },
+                "required": ["t_used"]
+            }
+        },
+        {
+            "name": "pctx_handoff",
+            "description": "Compile a deterministic zero-loss state snapshot (JSON + Markdown) for session renewal.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "workspace": { "type": "string" },
+                    "next_step": { "type": "string" },
+                    "max_tokens": { "type": "integer" }
+                }
+            }
         }
     ])
 }
 
-fn dispatch_tool(name: &str, args: &Value, default_ws: &PathBuf, rules_dir: &PathBuf) -> Value {
+fn dispatch_tool(name: &str, args: &Value, default_ws: &Path, rules_dir: &Path) -> Value {
     let ws = args
         .get("workspace")
         .and_then(Value::as_str)
         .map(PathBuf::from)
-        .unwrap_or_else(|| default_ws.clone());
+        .unwrap_or_else(|| default_ws.to_path_buf());
 
     match name {
         "pctx_prepare" => {
             let prompt = args.get("prompt").and_then(Value::as_str).unwrap_or("");
             let ctx = Ctx {
                 workspace: ws,
-                rules_dir: rules_dir.clone(),
+                rules_dir: rules_dir.to_path_buf(),
                 artifact_path: None,
                 profile: load_profile(rules_dir),
             };
@@ -168,6 +202,53 @@ fn dispatch_tool(name: &str, args: &Value, default_ws: &PathBuf, rules_dir: &Pat
             text_result(&restored)
         }
         "pctx_stats" => text_result(&compute_stats_json(&ws)),
+        "pctx_session_tick" => {
+            let str_vec = |key: &str| -> Vec<String> {
+                args.get(key)
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(ToString::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
+            let turn = TurnTelemetry {
+                turn: 0,
+                t_used: args.get("t_used").and_then(Value::as_u64).unwrap_or(0) as usize,
+                t_stale: args.get("t_stale").and_then(Value::as_u64).unwrap_or(0) as usize,
+                active_blocks: Vec::new(),
+                active_files: str_vec("active_files"),
+                ast_symbols: str_vec("ast_symbols"),
+                lexical_terms: str_vec("lexical_terms"),
+                diagnostics: str_vec("diagnostics"),
+                edited_ranges: Vec::new(),
+                is_short_corrective: args
+                    .get("is_short_corrective")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                handoff_fidelity: 0.9,
+            };
+            match record_session_turn(&ws, turn) {
+                Ok(eval) => text_result(&serde_json::to_string_pretty(&eval).unwrap_or_default()),
+                Err(e) => text_result(&format!("error: {e}")),
+            }
+        }
+        "pctx_handoff" => {
+            let next_step = args
+                .get("next_step")
+                .and_then(Value::as_str)
+                .unwrap_or("Continue next task");
+            let max_tokens = args
+                .get("max_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(1500) as usize;
+            match compile_workspace_handoff(&ws, next_step, max_tokens) {
+                Ok(art) => text_result(&serde_json::to_string_pretty(&art).unwrap_or_default()),
+                Err(e) => text_result(&format!("error: {e}")),
+            }
+        }
         _ => text_result("unknown tool"),
     }
 }

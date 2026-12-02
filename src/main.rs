@@ -4,7 +4,10 @@ use std::path::{Path, PathBuf};
 use clap::{Parser, Subcommand};
 use serde_json::{json, Value};
 
-use pctx::context::{expand_file, load_profile, prepare};
+use pctx::context::{
+    compile_workspace_handoff, expand_file, load_profile, prepare, record_session_turn,
+};
+use pctx::core::math::TurnTelemetry;
 use pctx::mcp::run_stdio_server;
 use pctx::types::Ctx;
 use pctx::web::serve_panel;
@@ -45,6 +48,22 @@ enum Command {
         #[arg(long)]
         auto_rule: bool,
     },
+    SessionTick {
+        #[arg(long)]
+        t_used: usize,
+        #[arg(long, default_value_t = 0)]
+        t_stale: usize,
+        #[arg(long)]
+        file: Vec<String>,
+        #[arg(long)]
+        diag: Vec<String>,
+    },
+    Handoff {
+        #[arg(long, default_value = "Continue next task")]
+        next_step: String,
+        #[arg(long, default_value_t = 1500)]
+        max_tokens: usize,
+    },
 }
 
 #[tokio::main]
@@ -67,8 +86,13 @@ async fn main() {
             println!("{}", serde_json::to_string_pretty(&pkg).expect("json"));
         }
         Command::Expand { path, start, lines } => {
-            let slice = expand_file(&cli.workspace, &path, start, lines).expect("expand failed");
-            println!("{slice}");
+            match expand_file(&cli.workspace, &path, start, lines) {
+                Ok(slice) => println!("{slice}"),
+                Err(err) => {
+                    eprintln!("expand error: {err}");
+                    std::process::exit(1);
+                }
+            }
         }
         Command::ServeMcp => {
             run_stdio_server(cli.workspace, rules_dir).expect("mcp server failed");
@@ -80,6 +104,36 @@ async fn main() {
         }
         Command::Setup { auto_rule } => {
             run_setup(&rules_dir, auto_rule);
+        }
+        Command::SessionTick {
+            t_used,
+            t_stale,
+            file,
+            diag,
+        } => {
+            let turn = TurnTelemetry {
+                turn: 0,
+                t_used,
+                t_stale,
+                active_blocks: Vec::new(),
+                active_files: file,
+                ast_symbols: Vec::new(),
+                lexical_terms: Vec::new(),
+                diagnostics: diag,
+                edited_ranges: Vec::new(),
+                is_short_corrective: false,
+                handoff_fidelity: 0.9,
+            };
+            let eval = record_session_turn(&cli.workspace, turn).expect("session tick failed");
+            println!("{}", serde_json::to_string_pretty(&eval).expect("json"));
+        }
+        Command::Handoff {
+            next_step,
+            max_tokens,
+        } => {
+            let art = compile_workspace_handoff(&cli.workspace, &next_step, max_tokens)
+                .expect("handoff failed");
+            println!("{}", art.markdown);
         }
     }
 }

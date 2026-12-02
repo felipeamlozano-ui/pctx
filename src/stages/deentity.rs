@@ -19,7 +19,8 @@ struct EntityRules {
     patterns: Vec<EntityPattern>,
 }
 
-static ENTITY_CACHE: OnceLock<Mutex<HashMap<PathBuf, (u128, u64, Vec<Regex>)>>> = OnceLock::new();
+type EntityCacheMap = HashMap<PathBuf, (u128, u64, Vec<Regex>)>;
+static ENTITY_CACHE: OnceLock<Mutex<EntityCacheMap>> = OnceLock::new();
 
 fn file_stamp(path: &Path) -> Option<(u128, u64)> {
     let meta = fs::metadata(path).ok()?;

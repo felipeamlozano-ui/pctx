@@ -11,6 +11,14 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 use crate::compiler::Compiler;
+use crate::core::ast::{AstCache, AstSkeletonizer, Blake3Hash};
+use crate::core::handoff::{HandoffArtifact, HandoffCompiler, HandoffInput};
+use crate::core::math::{
+    ContextScorer, HealthBreakdown, OptimalHorizonSolver, ScorerConfig, SolverOutput,
+    TurnTelemetry,
+};
+use crate::core::packer::{DegradationLevel, KvPrefixPacker, SelectedUnit, Tier};
+use crate::core::ports::{ApproxTokenizer, FileDiff};
 use crate::stages::{
     artifactize::ArtifactizeStage, contract::ContractStage, deentity::DeentityStage,
     normalize::NormalizeStage, scope::ScopeStage,
@@ -37,6 +45,8 @@ pub struct PreparedPackage {
     pub saved_pct: f64,
     pub index: Vec<FileEntry>,
     pub context_summary: String,
+    #[serde(default)]
+    pub prefix_cache_hit_ratio: f64,
 }
 
 pub fn load_profile(rules_dir: &Path) -> ProfileConfig {
@@ -79,6 +89,8 @@ struct CachedFile {
 }
 
 static WORKSPACE_CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedFile>>> = OnceLock::new();
+static AST_CACHE: OnceLock<AstCache> = OnceLock::new();
+static PREFIX_HASH_CACHE: OnceLock<Mutex<HashMap<PathBuf, Vec<Blake3Hash>>>> = OnceLock::new();
 
 fn extract_symbols(path: &Path, content: &str) -> Vec<String> {
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
@@ -308,6 +320,46 @@ pub fn prepare(prompt: &str, ctx: &Ctx) -> Result<PreparedPackage> {
         0.0
     };
 
+    // Compute canonical KV prefix cache hit ratio across prepare() calls.
+    let mut units: Vec<SelectedUnit> = Vec::with_capacity(kept.len() + 1);
+    units.push(SelectedUnit {
+        id: "__prompt__".to_string(),
+        path: "__prompt__".to_string(),
+        tier: Tier::Immutable,
+        level: DegradationLevel::FullFile,
+        tokens: compiled.intent.raw.len().div_ceil(4),
+        density: f64::INFINITY,
+        content: compiled.intent.raw.clone(),
+    });
+    for e in &kept {
+        let line = if e.symbols.is_empty() {
+            format!("[#{}] {} ({}B)", e.id, e.path, e.bytes)
+        } else {
+            format!("[#{}] {} ({}B): {}", e.id, e.path, e.bytes, e.symbols.join(", "))
+        };
+        units.push(SelectedUnit {
+            id: e.path.clone(),
+            path: e.path.clone(),
+            tier: Tier::SemiStable,
+            level: DegradationLevel::SymbolSummary,
+            tokens: line.len().div_ceil(4),
+            density: e.score as f64,
+            content: line,
+        });
+    }
+    let prefix_store = PREFIX_HASH_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let prev_hashes = prefix_store
+        .lock()
+        .ok()
+        .and_then(|g| g.get(&ctx.workspace).cloned())
+        .unwrap_or_default();
+    let kv_packed = KvPrefixPacker::pack_canonical(&units, &prev_hashes);
+    let prefix_cache_hit_ratio = (kv_packed.prefix_cache_hit_ratio * 100.0).round() / 100.0;
+    let new_hashes: Vec<Blake3Hash> = kv_packed.blocks.iter().map(|b| b.prefix_hash).collect();
+    if let Ok(mut g) = prefix_store.lock() {
+        g.insert(ctx.workspace.clone(), new_hashes);
+    }
+
     let selected_paths: Vec<String> = kept
         .iter()
         .take(8)
@@ -333,6 +385,11 @@ pub fn prepare(prompt: &str, ctx: &Ctx) -> Result<PreparedPackage> {
         redactions: compiled.intent.placeholders.len(),
         facts_count: compiled.intent.facts.len(),
         budget_bytes: ctx.profile.budget_bytes,
+        health_score: None,
+        n_star: None,
+        remaining_turns: None,
+        dominant_factor: None,
+        prefix_cache_hit_ratio: Some(prefix_cache_hit_ratio),
     });
 
     Ok(PreparedPackage {
@@ -345,6 +402,7 @@ pub fn prepare(prompt: &str, ctx: &Ctx) -> Result<PreparedPackage> {
         saved_pct,
         index: kept,
         context_summary,
+        prefix_cache_hit_ratio,
     })
 }
 
@@ -386,6 +444,11 @@ pub fn expand_file(workspace: &Path, rel_path: &str, start_line: usize, max_line
         redactions: 0,
         facts_count: 0,
         budget_bytes: 0,
+        health_score: None,
+        n_star: None,
+        remaining_turns: None,
+        dominant_factor: None,
+        prefix_cache_hit_ratio: None,
     });
     Ok(out)
 }
@@ -417,7 +480,165 @@ pub fn log_restore_metric(
         redactions: placeholders,
         facts_count: 0,
         budget_bytes: 0,
+        health_score: None,
+        n_star: None,
+        remaining_turns: None,
+        dominant_factor: None,
+        prefix_cache_hit_ratio: None,
     });
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionEvaluation {
+    pub breakdown: HealthBreakdown,
+    pub solver: SolverOutput,
+}
+
+pub fn load_session_history(workspace: &Path) -> Vec<TurnTelemetry> {
+    let path = workspace.join("runs").join("session.jsonl");
+    let Ok(raw) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    raw.lines()
+        .filter_map(|l| serde_json::from_str::<TurnTelemetry>(l).ok())
+        .collect()
+}
+
+pub fn record_session_turn(workspace: &Path, mut turn: TurnTelemetry) -> Result<SessionEvaluation> {
+    let started = Instant::now();
+    let mut history = load_session_history(workspace);
+    if turn.turn == 0 {
+        turn.turn = history.len() + 1;
+    }
+
+    let runs_dir = workspace.join("runs");
+    fs::create_dir_all(&runs_dir)?;
+    let session_path = runs_dir.join("session.jsonl");
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(session_path) {
+        if let Ok(mut line) = serde_json::to_string(&turn) {
+            line.push('\n');
+            let _ = f.write_all(line.as_bytes());
+        }
+    }
+
+    history.push(turn.clone());
+    let cfg = ScorerConfig::default();
+    let scorer = ContextScorer::new(cfg.clone());
+    let solver = OptimalHorizonSolver::new(cfg);
+
+    let breakdowns = scorer.evaluate_series(&history);
+    let breakdown = breakdowns
+        .last()
+        .cloned()
+        .ok_or_else(|| crate::types::PctxError::Stage("empty session history".into()))?;
+    let solver_out = solver
+        .solve(&history, &breakdowns)
+        .ok_or_else(|| crate::types::PctxError::Stage("solver returned None".into()))?;
+
+    let remaining = solver_out.n_star.saturating_sub(solver_out.current_turn);
+    let dom = format!("{:?}", breakdown.dominant_factor);
+    log_metric(
+        workspace,
+        &RunMetric {
+            timestamp_ms: now_ms(),
+            op: "session_tick".to_string(),
+            profile: "n_star".to_string(),
+            raw_bytes: turn.t_used,
+            refined_bytes: turn.t_used.saturating_sub(turn.t_stale),
+            context_bytes: turn.t_used,
+            total_repo_bytes: turn.t_used,
+            saved_pct: 0.0,
+            manifest: Default::default(),
+            duration_ms: started.elapsed().as_millis(),
+            prompt_preview: format!("turn {} | H={:.2} | N*={}", breakdown.turn, breakdown.health_score, solver_out.n_star),
+            refined_preview: format!("dom={dom} remaining={remaining}"),
+            total_repo_files: turn.active_files.len(),
+            selected_files: turn.active_files.len(),
+            selected_paths: turn.active_files.clone(),
+            redactions: 0,
+            facts_count: turn.ast_symbols.len(),
+            budget_bytes: 0,
+            health_score: Some(breakdown.health_score),
+            n_star: Some(solver_out.n_star),
+            remaining_turns: Some(remaining),
+            dominant_factor: Some(dom),
+            prefix_cache_hit_ratio: None,
+        },
+    );
+
+    Ok(SessionEvaluation {
+        breakdown,
+        solver: solver_out,
+    })
+}
+
+pub fn compile_workspace_handoff(
+    workspace: &Path,
+    next_step: &str,
+    max_tokens: usize,
+) -> Result<HandoffArtifact> {
+    let history = load_session_history(workspace);
+    let turn = history.len();
+    let mut active_files: Vec<String> = Vec::new();
+    let mut active_symbols: Vec<String> = Vec::new();
+    let mut diagnostics: Vec<String> = Vec::new();
+
+    for h in history.iter().rev().take(4) {
+        for f in &h.active_files {
+            if !active_files.contains(f) {
+                active_files.push(f.clone());
+            }
+        }
+        for s in &h.ast_symbols {
+            if !active_symbols.contains(s) {
+                active_symbols.push(s.clone());
+            }
+        }
+        if diagnostics.is_empty() && !h.diagnostics.is_empty() {
+            diagnostics = h.diagnostics.clone();
+        }
+    }
+
+    let mut workspace_files = Vec::new();
+    for rel in &active_files {
+        let full = workspace.join(rel);
+        if let Ok(content) = fs::read_to_string(&full) {
+            let ext = full.extension().and_then(|e| e.to_str()).unwrap_or("");
+            let lang = AstSkeletonizer::language_for_ext(ext).to_string();
+            workspace_files.push((rel.clone(), lang, content));
+        }
+    }
+
+    let _cache = AST_CACHE.get_or_init(AstCache::new);
+    let ast = AstSkeletonizer::new();
+    let tok = ApproxTokenizer;
+    let input = HandoffInput {
+        session_id: workspace
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("pctx")
+            .to_string(),
+        turn,
+        user_turns: Vec::new(),
+        net_diffs: Vec::<FileDiff>::new(),
+        workspace_files,
+        active_files,
+        active_symbols,
+        last_build_passed: if diagnostics.is_empty() {
+            Some(true)
+        } else {
+            Some(false)
+        },
+        last_build_log: if diagnostics.is_empty() {
+            None
+        } else {
+            Some(diagnostics.join("\n"))
+        },
+        next_step: next_step.to_string(),
+        target_max_tokens: max_tokens,
+    };
+
+    Ok(HandoffCompiler.compile(&input, &ast, &tok))
 }
 
 fn now_ms() -> u128 {

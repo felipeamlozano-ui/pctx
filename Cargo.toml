@@ -5,22 +5,41 @@ edition = "2021"
 
 [dependencies]
 axum = "0.8"
+blake3 = "1"
 clap = { version = "4", features = ["derive"] }
+dashmap = "6"
 goblin = "0.9"
 ignore = "0.4"
+rayon = "1"
 regex = "1"
+rustc-hash = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
+tiktoken-rs = "0.6"
 tokio = { version = "1", features = ["full"] }
 toml = "0.8"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tree-sitter = "0.25"
+tree-sitter-c = "0.23"
+tree-sitter-cpp = "0.23"
+tree-sitter-dart = "0.3"
+tree-sitter-javascript = "0.23"
+tree-sitter-python = "0.23"
+tree-sitter-rust = "0.23"
+tree-sitter-typescript = "0.23"
 
 [dev-dependencies]
+criterion = { version = "0.5", features = ["html_reports"] }
 insta = { version = "1", features = ["json"] }
+proptest = "1"
 
 [profile.release]
 opt-level = 3
 lto = "thin"
 codegen-units = 1
+
+[[bench]]
+name = "pctx_bench"
+harness = false

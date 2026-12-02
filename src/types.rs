@@ -148,6 +148,16 @@ pub struct RunMetric {
     pub facts_count: usize,
     #[serde(default)]
     pub budget_bytes: usize,
+    #[serde(default)]
+    pub health_score: Option<f64>,
+    #[serde(default)]
+    pub n_star: Option<usize>,
+    #[serde(default)]
+    pub remaining_turns: Option<usize>,
+    #[serde(default)]
+    pub dominant_factor: Option<String>,
+    #[serde(default)]
+    pub prefix_cache_hit_ratio: Option<f64>,
 }
 
 fn default_op() -> String {
