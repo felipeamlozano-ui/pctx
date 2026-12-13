@@ -1,6 +1,7 @@
+use std::collections::BTreeMap;
 use std::fs;
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
 
 use axum::{
     extract::{Query, State},
@@ -12,13 +13,25 @@ use axum::{
 use serde::Deserialize;
 
 use crate::context::{compile_workspace_handoff, load_profile, load_session_history, prepare};
+use crate::core::graph::query_workspace_graph;
 use crate::core::math::{ContextScorer, OptimalHorizonSolver, ScorerConfig};
+use crate::core::memory::{mem_put, mem_search, mem_sync};
 use crate::types::{Ctx, Result, RunMetric};
 
 #[derive(Clone)]
 struct AppState {
-    workspace: PathBuf,
+    workspace: Arc<RwLock<PathBuf>>,
     rules_dir: PathBuf,
+}
+
+fn resolve_ws(st: &AppState, q_ws: Option<&Path>) -> PathBuf {
+    if let Some(p) = q_ws {
+        return p.to_path_buf();
+    }
+    st.workspace
+        .read()
+        .map(|g| g.clone())
+        .unwrap_or_else(|_| PathBuf::from("."))
 }
 
 #[derive(Deserialize)]
@@ -37,12 +50,21 @@ struct RunRequest {
 }
 
 pub async fn serve_panel(workspace: PathBuf, rules_dir: PathBuf, port: u16) -> Result<()> {
-    let state = Arc::new(AppState { workspace, rules_dir });
+    record_recent_workspace(&workspace);
+    let state = Arc::new(AppState {
+        workspace: Arc::new(RwLock::new(workspace)),
+        rules_dir,
+    });
     let app = Router::new()
         .route("/", get(index_html))
+        .route("/api/workspaces", get(get_workspaces))
+        .route("/api/workspaces/select", post(post_select_workspace))
         .route("/api/metrics", get(get_metrics))
         .route("/api/dashboard", get(get_dashboard))
         .route("/api/session", get(get_session))
+        .route("/api/graph", get(get_graph))
+        .route("/api/memory", get(get_memory).post(post_memory))
+        .route("/api/swarm", get(get_swarm))
         .route("/api/handoff", post(post_handoff))
         .route("/api/run", post(post_run))
         .route("/api/rules", get(get_rules).post(post_rules))
@@ -70,24 +92,373 @@ fn read_runs(workspace: &std::path::Path) -> Vec<RunMetric> {
 #[derive(Deserialize, Default)]
 struct WsQuery {
     workspace: Option<PathBuf>,
+    seeds: Option<String>,
+    depth: Option<usize>,
+    since_seq: Option<u64>,
+    q: Option<String>,
+}
+
+fn recent_workspaces_path() -> Option<PathBuf> {
+    std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(|h| PathBuf::from(h).join(".pctx").join("recent_workspaces.json"))
+}
+
+fn load_recent_workspaces() -> Vec<String> {
+    let Some(p) = recent_workspaces_path() else {
+        return Vec::new();
+    };
+    fs::read_to_string(p)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
+        .unwrap_or_default()
+}
+
+fn record_recent_workspace(ws: &Path) {
+    let Some(p) = recent_workspaces_path() else {
+        return;
+    };
+    if let Some(parent) = p.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let canon = ws.to_string_lossy().to_string();
+    let mut list = load_recent_workspaces();
+    list.retain(|x| !x.eq_ignore_ascii_case(&canon));
+    list.insert(0, canon);
+    list.truncate(20);
+    if let Ok(json) = serde_json::to_string_pretty(&list) {
+        let _ = fs::write(p, json);
+    }
+}
+
+fn detect_project_marker(dir: &Path) -> Option<&'static str> {
+    if dir.join("Cargo.toml").is_file() {
+        return Some("Rust");
+    }
+    if dir.join("pubspec.yaml").is_file() {
+        return Some("Flutter/Dart");
+    }
+    if dir.join("package.json").is_file() {
+        return Some("Node/TS");
+    }
+    if dir.join("pyproject.toml").is_file() || dir.join("manage.py").is_file() {
+        return Some("Python");
+    }
+    if dir.join("go.mod").is_file() {
+        return Some("Go");
+    }
+    if dir.join("CMakeLists.txt").is_file() || dir.join("Makefile").is_file() {
+        return Some("C/C++");
+    }
+    if dir.join(".git").exists()
+        || dir.join(".pctx").exists()
+        || dir.join("runs").exists()
+        || dir.join("src").is_dir()
+        || dir.join("AGENTS.md").is_file()
+        || dir.join(".serena").is_dir()
+        || dir.join("graphify-out").is_dir()
+    {
+        return Some("Repo");
+    }
+    None
+}
+
+fn norm_ws_key(p: &Path) -> String {
+    p.to_string_lossy()
+        .trim_end_matches(['\\', '/'])
+        .to_ascii_lowercase()
+}
+
+async fn get_workspaces(State(st): State<Arc<AppState>>) -> Json<serde_json::Value> {
+    let active = resolve_ws(&st, None);
+    let mut found: BTreeMap<String, serde_json::Value> = BTreeMap::new();
+
+    let mut add_candidate = |p: &Path| {
+        if !p.is_dir() {
+            return;
+        }
+        let clean = p.to_string_lossy().trim_end_matches(['\\', '/']).to_string();
+        let lower = norm_ws_key(p);
+        if found.contains_key(&lower) {
+            return;
+        }
+        let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("workspace");
+        let lang = detect_project_marker(p).unwrap_or("Folder");
+        let has_pctx = p.join(".pctx").exists() || p.join("runs").exists();
+        let has_git = p.join(".git").exists();
+        found.insert(
+            lower,
+            serde_json::json!({
+                "name": name,
+                "path": clean,
+                "lang": lang,
+                "has_pctx": has_pctx,
+                "has_git": has_git,
+            }),
+        );
+    };
+
+    add_candidate(&active);
+    for recent in load_recent_workspaces() {
+        add_candidate(Path::new(&recent));
+    }
+
+    if let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) {
+        let h = PathBuf::from(home);
+        for sub in [
+            "Desktop",
+            "Downloads",
+            "Documents",
+            "Projects",
+            "source\\repos",
+            "OneDrive\\Desktop",
+            "OneDrive\\Documents",
+        ] {
+            let root = h.join(sub);
+            if let Ok(entries) = fs::read_dir(&root) {
+                for ent in entries.flatten().take(250) {
+                    let p = ent.path();
+                    if p.is_dir() && detect_project_marker(&p).is_some() {
+                        add_candidate(&p);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut list: Vec<serde_json::Value> = found.into_values().collect();
+    let active_str = active.to_string_lossy().to_string();
+    list.sort_by(|a, b| {
+        let ap = a.get("path").and_then(|v| v.as_str()).unwrap_or("");
+        let bp = b.get("path").and_then(|v| v.as_str()).unwrap_or("");
+        let a_act = ap.eq_ignore_ascii_case(&active_str);
+        let b_act = bp.eq_ignore_ascii_case(&active_str);
+        b_act
+            .cmp(&a_act)
+            .then_with(|| {
+                let a_p = a.get("has_pctx").and_then(|v| v.as_bool()).unwrap_or(false);
+                let b_p = b.get("has_pctx").and_then(|v| v.as_bool()).unwrap_or(false);
+                b_p.cmp(&a_p)
+            })
+            .then_with(|| ap.cmp(bp))
+    });
+
+    Json(serde_json::json!({
+        "active": active_str,
+        "workspaces": list,
+    }))
+}
+
+#[derive(Deserialize)]
+struct SelectWsReq {
+    path: String,
+}
+
+async fn post_select_workspace(
+    State(st): State<Arc<AppState>>,
+    Json(body): Json<SelectWsReq>,
+) -> impl IntoResponse {
+    let p = PathBuf::from(body.path.trim());
+    if !p.is_dir() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": "Diretório não encontrado" })),
+        );
+    }
+    if let Ok(mut g) = st.workspace.write() {
+        *g = p.clone();
+    }
+    record_recent_workspace(&p);
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({ "ok": true, "workspace": p.to_string_lossy() })),
+    )
 }
 
 async fn get_metrics(
     State(st): State<Arc<AppState>>,
     Query(q): Query<WsQuery>,
 ) -> Json<Vec<RunMetric>> {
-    let ws = q.workspace.as_deref().unwrap_or(&st.workspace);
-    Json(read_runs(ws))
+    let ws = resolve_ws(&st, q.workspace.as_deref());
+    Json(read_runs(&ws))
+}
+
+async fn get_graph(
+    State(st): State<Arc<AppState>>,
+    Query(q): Query<WsQuery>,
+) -> Json<serde_json::Value> {
+    let ws = resolve_ws(&st, q.workspace.as_deref());
+    let seeds: Vec<String> = q
+        .seeds
+        .unwrap_or_default()
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let depth = q.depth.unwrap_or(2);
+    match query_workspace_graph(&ws, &seeds, depth, 8192) {
+        Ok(res) => Json(serde_json::to_value(res).unwrap_or_default()),
+        Err(e) => Json(serde_json::json!({ "error": e.to_string() })),
+    }
+}
+
+async fn get_memory(
+    State(st): State<Arc<AppState>>,
+    Query(q): Query<WsQuery>,
+) -> Json<serde_json::Value> {
+    let ws = resolve_ws(&st, q.workspace.as_deref());
+    if let Some(query_str) = q.q.as_deref().filter(|s| !s.trim().is_empty()) {
+        match mem_search(&ws, query_str, None, 30, 16384) {
+            Ok(entries) => Json(serde_json::json!({ "latest_seq": entries.first().map(|e| e.seq).unwrap_or(0), "entries": entries })),
+            Err(e) => Json(serde_json::json!({ "error": e.to_string() })),
+        }
+    } else {
+        match mem_sync(&ws, q.since_seq.unwrap_or(0), None, 16384) {
+            Ok((latest_seq, entries)) => {
+                Json(serde_json::json!({ "latest_seq": latest_seq, "entries": entries }))
+            }
+            Err(e) => Json(serde_json::json!({ "error": e.to_string() })),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct MemPutReq {
+    #[serde(default = "default_agent")]
+    agent_id: String,
+    #[serde(default = "default_ns")]
+    namespace: String,
+    key: String,
+    value: String,
+}
+fn default_agent() -> String { "user-panel".to_string() }
+fn default_ns() -> String { "shared".to_string() }
+
+async fn post_memory(
+    State(st): State<Arc<AppState>>,
+    Json(body): Json<MemPutReq>,
+) -> impl IntoResponse {
+    let ws = resolve_ws(&st, None);
+    if body.key.trim().is_empty() || body.value.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": "key e value obrigatórios" })),
+        );
+    }
+    match mem_put(&ws, &body.agent_id, &body.namespace, &body.key, &body.value, None) {
+        Ok(seq) => (StatusCode::OK, Json(serde_json::json!({ "ok": true, "seq": seq }))),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "ok": false, "error": e.to_string() })),
+        ),
+    }
+}
+
+async fn get_swarm(
+    State(st): State<Arc<AppState>>,
+    Query(q): Query<WsQuery>,
+) -> Json<serde_json::Value> {
+    let ws = resolve_ws(&st, q.workspace.as_deref());
+    let (latest_seq, entries) = mem_sync(&ws, 0, None, 16384).unwrap_or((0, Vec::new()));
+
+    let mut sessions = Vec::new();
+    if let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) {
+        let brain_dir = PathBuf::from(home)
+            .join(".gemini")
+            .join("antigravity")
+            .join("brain");
+        if let Ok(rd) = fs::read_dir(&brain_dir) {
+            let mut dirs: Vec<(std::time::SystemTime, PathBuf)> = rd
+                .flatten()
+                .filter_map(|e| {
+                    let p = e.path();
+                    if !p.is_dir() {
+                        return None;
+                    }
+                    let log = p.join(".system_generated").join("logs").join("transcript.jsonl");
+                    if !log.is_file() {
+                        return None;
+                    }
+                    let mtime = fs::metadata(&log).and_then(|m| m.modified()).ok()?;
+                    Some((mtime, p))
+                })
+                .collect();
+            dirs.sort_by(|a, b| b.0.cmp(&a.0));
+
+            for (_, p) in dirs.into_iter().take(12) {
+                let cid = p.file_name().and_then(|n| n.to_str()).unwrap_or("").to_string();
+                let log = p.join(".system_generated").join("logs").join("transcript.jsonl");
+                let raw = fs::read_to_string(&log).unwrap_or_default();
+                let mut user_msgs = 0usize;
+                let mut planner_turns = 0usize;
+                let mut pctx_calls = 0usize;
+                let mut swarm_calls = 0usize;
+                let mut subagents = 0usize;
+                let mut last_model = String::new();
+                let mut last_prompt = String::new();
+
+                for line in raw.lines() {
+                    if line.contains("\"USER_INPUT\"") {
+                        user_msgs += 1;
+                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
+                            if let Some(c) = v.get("content").and_then(|x| x.as_str()) {
+                                let clean = c.replace("<USER_REQUEST>", "").replace("</USER_REQUEST>", "");
+                                let trimmed = clean.trim();
+                                if !trimmed.is_empty() {
+                                    last_prompt = trimmed.chars().take(120).collect();
+                                }
+                            }
+                        }
+                    } else if line.contains("\"PLANNER_RESPONSE\"") {
+                        planner_turns += 1;
+                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
+                            if let Some(m) = v.get("model").and_then(|x| x.as_str()) {
+                                last_model = m.to_string();
+                            }
+                        }
+                    }
+                    if line.contains("pctx_") {
+                        pctx_calls += 1;
+                    }
+                    if line.contains("\"swarm\"") || line.contains("swarm_") {
+                        swarm_calls += 1;
+                    }
+                    if line.contains("invoke_subagent") {
+                        subagents += 1;
+                    }
+                }
+
+                sessions.push(serde_json::json!({
+                    "id": cid,
+                    "short_id": cid.chars().take(8).collect::<String>(),
+                    "user_msgs": user_msgs,
+                    "planner_turns": planner_turns,
+                    "pctx_calls": pctx_calls,
+                    "swarm_calls": swarm_calls,
+                    "subagents": subagents,
+                    "model": last_model,
+                    "last_prompt": last_prompt,
+                }));
+            }
+        }
+    }
+
+    Json(serde_json::json!({
+        "workspace": ws.to_string_lossy(),
+        "latest_seq": latest_seq,
+        "blackboard": entries,
+        "sessions": sessions,
+    }))
 }
 
 async fn get_dashboard(
     State(st): State<Arc<AppState>>,
     Query(q): Query<WsQuery>,
 ) -> Json<serde_json::Value> {
-    let ws = q.workspace.as_deref().unwrap_or(&st.workspace);
-    let runs = read_runs(ws);
+    let ws = resolve_ws(&st, q.workspace.as_deref());
+    let runs = read_runs(&ws);
     let profile = load_profile(&st.rules_dir);
-    let session_health = compute_session_health(ws);
+    let session_health = compute_session_health(&ws);
     let ws_name = ws
         .file_name()
         .and_then(|n| n.to_str())
@@ -103,9 +474,46 @@ async fn get_dashboard(
 }
 
 fn compute_session_health(workspace: &std::path::Path) -> serde_json::Value {
-    let history = load_session_history(workspace);
+    let mut history = load_session_history(workspace);
+    let mut source = "session_tick";
     if history.is_empty() {
-        return serde_json::json!(null);
+        let runs = read_runs(workspace);
+        if runs.is_empty() {
+            history.push(crate::core::math::TurnTelemetry {
+                turn: 1,
+                t_used: 1500,
+                t_stale: 0,
+                active_blocks: Vec::new(),
+                active_files: Vec::new(),
+                ast_symbols: Vec::new(),
+                lexical_terms: Vec::new(),
+                diagnostics: Vec::new(),
+                edited_ranges: Vec::new(),
+                is_short_corrective: false,
+                handoff_fidelity: 0.95,
+            });
+            source = "baseline";
+        } else {
+            let mut cum_tokens = 0usize;
+            for (idx, r) in runs.iter().rev().take(20).collect::<Vec<_>>().into_iter().rev().enumerate() {
+                let turn_toks = (r.refined_bytes + r.context_bytes).div_ceil(4).max(120);
+                cum_tokens += turn_toks;
+                history.push(crate::core::math::TurnTelemetry {
+                    turn: idx + 1,
+                    t_used: cum_tokens,
+                    t_stale: cum_tokens / 4,
+                    active_blocks: Vec::new(),
+                    active_files: r.selected_paths.clone(),
+                    ast_symbols: Vec::new(),
+                    lexical_terms: Vec::new(),
+                    diagnostics: Vec::new(),
+                    edited_ranges: Vec::new(),
+                    is_short_corrective: false,
+                    handoff_fidelity: 0.9,
+                });
+            }
+            source = "estimated_from_runs";
+        }
     }
     let cfg = ScorerConfig::default();
     let scorer = ContextScorer::new(cfg.clone());
@@ -113,6 +521,8 @@ fn compute_session_health(workspace: &std::path::Path) -> serde_json::Value {
     let breakdowns = scorer.evaluate_series(&history);
     let out = solver.solve(&history, &breakdowns);
     serde_json::json!({
+        "source": source,
+        "turns": history.len(),
         "breakdown": breakdowns.last(),
         "solver": out,
     })
@@ -122,8 +532,8 @@ async fn get_session(
     State(st): State<Arc<AppState>>,
     Query(q): Query<WsQuery>,
 ) -> Json<serde_json::Value> {
-    let ws = q.workspace.as_deref().unwrap_or(&st.workspace);
-    Json(compute_session_health(ws))
+    let ws = resolve_ws(&st, q.workspace.as_deref());
+    Json(compute_session_health(&ws))
 }
 
 #[derive(Deserialize)]
@@ -146,7 +556,8 @@ async fn post_handoff(
     State(st): State<Arc<AppState>>,
     Json(body): Json<HandoffReq>,
 ) -> impl IntoResponse {
-    match compile_workspace_handoff(&st.workspace, &body.next_step, body.max_tokens) {
+    let ws = resolve_ws(&st, None);
+    match compile_workspace_handoff(&ws, &body.next_step, body.max_tokens) {
         Ok(art) => (StatusCode::OK, Json(serde_json::json!({ "ok": true, "handoff": art }))),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -165,8 +576,9 @@ async fn post_run(
             Json(serde_json::json!({ "ok": false, "error": "prompt cannot be empty" })),
         );
     }
+    let ws = resolve_ws(&st, None);
     let ctx = Ctx {
-        workspace: st.workspace.clone(),
+        workspace: ws,
         rules_dir: st.rules_dir.clone(),
         artifact_path: body.artifact.filter(|s| !s.trim().is_empty()),
         profile: load_profile(&st.rules_dir),
@@ -250,9 +662,26 @@ const PANEL_HTML: &str = r##"<!doctype html>
 }
 *{box-sizing:border-box}
 body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Inter,sans-serif;background:var(--bg);color:var(--text);font-size:13px;line-height:1.45}
-.topbar{background:var(--card);border-bottom:1px solid var(--border);padding:12px 24px;display:flex;align-items:center;justify-content:space-between;position:sticky;top:0;z-index:20}
-.brand{display:flex;align-items:center;gap:12px}
+.topbar{background:var(--card);border-bottom:1px solid var(--border);padding:10px 24px;display:flex;align-items:center;justify-content:space-between;position:sticky;top:0;z-index:20;gap:12px;flex-wrap:wrap}
+.brand{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
 .brand h1{margin:0;font-size:17px;font-weight:700;letter-spacing:-.01em}
+.ws-picker{display:inline-flex;align-items:center;gap:6px;background:#f8fafc;border:1px solid var(--border);border-radius:10px;padding:3px 8px}
+.ws-select{border:0;background:transparent;font-size:12px;font-weight:600;color:#0f172a;outline:none;max-width:290px;cursor:pointer}
+.nav-tabs{display:flex;gap:6px;background:var(--card);border-bottom:1px solid var(--border);padding:8px 24px;position:sticky;top:53px;z-index:19;overflow-x:auto}
+.tab-btn{border:1px solid transparent;background:transparent;padding:6px 13px;border-radius:8px;font-size:12px;font-weight:600;color:var(--muted);cursor:pointer;display:inline-flex;align-items:center;gap:6px;white-space:nowrap}
+.tab-btn:hover{background:#f1f5f9;color:var(--text)}
+.tab-btn.active{background:var(--text);color:#fff}
+.view-pane{display:none;flex-direction:column;gap:16px}
+.view-pane.active{display:flex}
+.split-2{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}
+.graph-wrap{border:1px solid var(--border);border-radius:10px;background:#fafcff;min-height:360px;position:relative;overflow:hidden}
+.feed-list{display:flex;flex-direction:column;gap:8px;max-height:520px;overflow:auto}
+.feed-item{border:1px solid var(--border);border-radius:10px;padding:10px 12px;background:#fff}
+.feed-item.claim{border-left:3px solid var(--amber)}
+.feed-item.decision{border-left:3px solid var(--blue)}
+.feed-item.finding{border-left:3px solid var(--teal)}
+.health-bar{height:10px;border-radius:999px;background:#e2e8f0;overflow:hidden;margin:8px 0}
+.health-fill{height:100%;transition:width .25s}
 .pill-ws{display:inline-flex;align-items:center;gap:6px;background:#f8fafc;border:1px solid var(--border);border-radius:999px;padding:4px 10px;font-size:12px;font-weight:500;color:#334155}
 .dot-live{width:8px;height:8px;border-radius:50%;background:#16a34a;display:inline-block}
 .dot-live.paused{background:#94a3b8}
@@ -322,25 +751,38 @@ textarea{min-height:120px}
 .field{margin-bottom:12px}
 .field label{font-size:12px;font-weight:600;color:#334155}
 .msg{font-size:12px;margin-top:8px}
-@media(max-width:1024px){.kpi-grid{grid-template-columns:repeat(2,1fr)}.charts-grid{grid-template-columns:1fr}}
+@media(max-width:1024px){.kpi-grid{grid-template-columns:repeat(2,1fr)}.charts-grid,.split-2{grid-template-columns:1fr}}
 @media(max-width:640px){.kpi-grid{grid-template-columns:1fr}}
 </style>
 </head>
 <body>
 <header class="topbar">
   <div class="brand">
-    <h1>Dashboard</h1>
-    <span class="pill-ws"><span id="liveDot" class="dot-live"></span><span id="wsLabel">Carregando...</span></span>
+    <h1>pctx</h1>
+    <div class="ws-picker" title="Trocar repositório / workspace ativo">
+      <span id="liveDot" class="dot-live"></span>
+      <select id="wsSelect" class="ws-select" onchange="switchWorkspace(this.value)"></select>
+      <button class="btn" style="padding:2px 7px;font-size:11px" onclick="openModal('wsModal')" title="Abrir caminho personalizado">+</button>
+    </div>
+    <span class="pill-ws" id="wsLabel">Carregando...</span>
   </div>
   <div class="actions">
     <button class="btn btn-teal" id="liveBtn" onclick="toggleLive()">Live: 3s</button>
-    <button class="btn btn-primary" onclick="openModal('runModal')">+ Executar no Núcleo</button>
+    <button class="btn btn-primary" onclick="openModal('runModal')">+ Prepare</button>
     <button class="btn" onclick="openRules()">Regras TOML</button>
-    <button class="btn" onclick="refresh()">Atualizar</button>
+    <button class="btn" onclick="refreshAll()">Atualizar</button>
   </div>
 </header>
 
+<nav class="nav-tabs">
+  <button class="tab-btn active" onclick="setTab('overview',this)">Visão Geral</button>
+  <button class="tab-btn" onclick="setTab('codegraph',this)">CodeGraph</button>
+  <button class="tab-btn" onclick="setTab('context',this)">Contexto &amp; N*</button>
+  <button class="tab-btn" onclick="setTab('swarm',this)">Swarm &amp; Agentes</button>
+</nav>
+
 <main class="wrap">
+  <div id="tab-overview" class="view-pane active">
   <section class="kpi-grid">
     <div class="card">
       <div class="kpi-head"><span class="kpi-label">Execuções</span><span class="kpi-ico" style="background:var(--blue-bg);color:var(--blue)">⚡</span></div>
@@ -476,7 +918,129 @@ textarea{min-height:120px}
       </div>
     </div>
   </section>
+  </div>
+
+  <!-- TAB: CODEGRAPH -->
+  <div id="tab-codegraph" class="view-pane">
+    <section class="card">
+      <div class="toolbar">
+        <div>
+          <h2 class="card-title">CodeGraph (Tree-sitter + Personalized PageRank)</h2>
+          <div class="card-sub" id="cgSub">Grafo incremental de dependências e símbolos por orçamento</div>
+        </div>
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+          <input class="search" id="cgSeeds" type="text" placeholder="Seeds (ex: mcp, pagerank, auth)..." onkeydown="if(event.key==='Enter')refreshGraph()">
+          <select id="cgDepth" class="btn" onchange="refreshGraph()">
+            <option value="1">Profundidade: 1</option>
+            <option value="2" selected>Profundidade: 2</option>
+            <option value="3">Profundidade: 3</option>
+          </select>
+          <button class="btn btn-primary" onclick="refreshGraph()">Consultar Grafo</button>
+        </div>
+      </div>
+      <div id="cgCycles" class="msg" style="margin-bottom:10px"></div>
+      <div class="split-2">
+        <div class="graph-wrap">
+          <svg id="cgSvg" width="100%" height="360" viewBox="0 0 680 360"></svg>
+          <div id="cgTip" class="tooltip"></div>
+        </div>
+        <div style="overflow:auto;max-height:360px">
+          <table>
+            <thead>
+              <tr><th>Arquivo</th><th>PageRank</th><th>Símbolos (@L)</th></tr>
+            </thead>
+            <tbody id="cgBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <!-- TAB: CONTEXTO & N* -->
+  <div id="tab-context" class="view-pane">
+    <section class="split-2">
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2 class="card-title">Saúde de Contexto H(t) &amp; Horizonte N*</h2>
+            <div class="card-sub">Monitoramento matemático de saturação e ponto de renovação</div>
+          </div>
+          <span id="ctxBadge" class="badge b-prepare">Sem telemetria</span>
+        </div>
+        <div class="kpi-val"><span id="ctxH">—</span><span class="kpi-unit">H(t)</span></div>
+        <div class="health-bar"><div id="ctxHBar" class="health-fill" style="width:0%;background:#16a34a"></div></div>
+        <div class="kpi-rows" style="margin-top:10px">
+          <div class="kpi-row"><span>Horizonte ótimo (N*)</span><span id="ctxNStar">—</span></div>
+          <div class="kpi-row"><span>Turnos restantes</span><span id="ctxRem">—</span></div>
+          <div class="kpi-row"><span>Fator dominante</span><span id="ctxFactor">—</span></div>
+          <div class="kpi-row"><span>Ação recomendada</span><span id="ctxAction">—</span></div>
+          <div class="kpi-row"><span>KV-Cache Prefix Hit</span><span id="ctxKv">—</span></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2 class="card-title">Handoff Zero-Loss &amp; Snapshot</h2>
+            <div class="card-sub">Compile um resumo determinístico (~800–1500 tokens) para renovar a sessão</div>
+          </div>
+          <button class="btn btn-primary" onclick="compileHandoff()">Compilar Handoff</button>
+        </div>
+        <div class="field"><label>Próximo passo (next_step)</label><input id="handoffNext" type="text" value="Continuar implementação no workspace ativo"></div>
+        <pre id="handoffOut" style="max-height:220px;background:#f8fafc;border:1px solid var(--border);border-radius:8px;padding:10px">Clique em "Compilar Handoff" para gerar o snapshot do workspace ativo.</pre>
+      </div>
+    </section>
+  </div>
+
+  <!-- TAB: SWARM & AGENTES -->
+  <div id="tab-swarm" class="view-pane">
+    <section class="split-2">
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2 class="card-title">Requisições &amp; Sessões de Agentes</h2>
+            <div class="card-sub">Conversas recentes do Antigravity (turns, modelos, pctx e swarm)</div>
+          </div>
+          <button class="btn" onclick="refreshSwarm()">Atualizar Feed</button>
+        </div>
+        <div id="swarmSessions" class="feed-list"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2 class="card-title">Blackboard Compartilhado (redb)</h2>
+            <div class="card-sub" id="bbSub">Delta-sync em tempo real entre coordenador e workers</div>
+          </div>
+        </div>
+        <div style="display:flex;gap:6px;margin-bottom:10px;flex-wrap:wrap">
+          <input id="bbKey" type="text" placeholder="Chave (ex: auth_claim)" style="flex:1;min-width:120px;margin:0">
+          <select id="bbNs" class="btn" style="padding:6px 8px">
+            <option value="findings">findings</option>
+            <option value="claims">claims</option>
+            <option value="decisions">decisions</option>
+            <option value="shared">shared</option>
+          </select>
+          <input id="bbVal" type="text" placeholder="Nota / descoberta / claim..." style="flex:2;min-width:180px;margin:0">
+          <button class="btn btn-primary" onclick="postMemoryNote()">Gravar</button>
+        </div>
+        <div id="bbFeed" class="feed-list"></div>
+      </div>
+    </section>
+  </div>
 </main>
+
+<div id="wsModal" class="modal-bg" onclick="if(event.target===this)closeModal('wsModal')">
+  <div class="modal" style="width:min(540px,100%)">
+    <h3>Abrir Workspace Personalizado</h3>
+    <div class="field"><label>Caminho absoluto do repositório no computador</label><input id="customWsPath" type="text" placeholder="Ex: C:\Users\Felipe\Desktop\TupiLingo"></div>
+    <div id="wsModalMsg" class="msg"></div>
+    <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:10px">
+      <button class="btn" onclick="closeModal('wsModal')">Cancelar</button>
+      <button class="btn btn-primary" onclick="applyCustomWs()">Trocar Workspace</button>
+    </div>
+  </div>
+</div>
 
 <div id="runModal" class="modal-bg" onclick="if(event.target===this)closeModal('runModal')">
   <div class="modal">
@@ -529,10 +1093,79 @@ function esc(s) {
   return String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 }
 
+let activeTab = 'overview';
+
+function setTab(name, btn) {
+  activeTab = name;
+  document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
+  if (btn) btn.classList.add('active');
+  document.querySelectorAll('.view-pane').forEach(p => p.classList.remove('active'));
+  const pane = document.getElementById('tab-' + name);
+  if (pane) pane.classList.add('active');
+  if (name === 'codegraph') refreshGraph();
+  if (name === 'swarm') refreshSwarm();
+  if (name === 'context') renderContextHealth();
+}
+
+async function loadWorkspaces() {
+  try {
+    const res = await fetch('/api/workspaces');
+    const data = await res.json();
+    const sel = document.getElementById('wsSelect');
+    const list = data.workspaces || [];
+    sel.innerHTML = list.map(w => {
+      const tag = w.has_pctx ? '● ' : '';
+      const selected = (w.path || '').toLowerCase() === (data.active || '').toLowerCase() ? 'selected' : '';
+      return `<option value="${esc(w.path)}" ${selected}>${tag}${esc(w.name)} (${esc(w.lang)})</option>`;
+    }).join('');
+  } catch (e) {}
+}
+
+async function switchWorkspace(path) {
+  if (!path) return;
+  const res = await fetch('/api/workspaces/select', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ path })
+  });
+  const d = await res.json();
+  if (d.ok) {
+    selectedIdx = null;
+    await refreshAll();
+  }
+}
+
+async function applyCustomWs() {
+  const path = document.getElementById('customWsPath').value.trim();
+  const msg = document.getElementById('wsModalMsg');
+  const res = await fetch('/api/workspaces/select', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ path })
+  });
+  const d = await res.json();
+  if (d.ok) {
+    msg.textContent = '';
+    closeModal('wsModal');
+    await loadWorkspaces();
+    await refreshAll();
+  } else {
+    msg.style.color = '#be123c';
+    msg.textContent = d.error || 'Erro ao trocar workspace';
+  }
+}
+
 async function refresh() {
   const res = await fetch('/api/dashboard');
   DATA = await res.json();
   renderAll();
+  renderContextHealth();
+}
+
+async function refreshAll() {
+  await refresh();
+  if (activeTab === 'codegraph') await refreshGraph();
+  if (activeTab === 'swarm') await refreshSwarm();
 }
 
 function renderAll() {
@@ -810,7 +1443,7 @@ async function saveRules() {
   if (data.ok) {
     msg.style.color = '#15803d';
     msg.textContent = 'Regras validadas e salvas com sucesso.';
-    refresh();
+    refreshAll();
   } else {
     msg.style.color = '#be123c';
     msg.textContent = `Erro: ${data.error}`;
@@ -834,7 +1467,7 @@ async function runCore() {
     const p = data.package;
     out.style.color = '#15803d';
     out.innerHTML = `Concluído: <strong>${p.package_bytes} B</strong> enviados de ${p.total_repo_bytes} B (<strong>${p.saved_pct.toFixed(2)}%</strong> economia, ${p.index.length} arquivos no índice).`;
-    await refresh();
+    await refreshAll();
   } else {
     out.style.color = '#be123c';
     out.textContent = `Erro: ${data.error}`;
@@ -849,10 +1482,161 @@ function toggleLive() {
 }
 function startTimer() {
   clearInterval(timer);
-  timer = setInterval(() => { if (liveOn) refresh(); }, 3000);
+  timer = setInterval(() => { if (liveOn) refreshAll(); }, 3000);
+}
+
+async function refreshGraph() {
+  const seeds = encodeURIComponent(document.getElementById('cgSeeds').value.trim());
+  const depth = document.getElementById('cgDepth').value || '2';
+  const res = await fetch(`/api/graph?seeds=${seeds}&depth=${depth}`);
+  const g = await res.json();
+  if (g.error) {
+    document.getElementById('cgSub').textContent = `Erro: ${g.error}`;
+    return;
+  }
+  const nodes = g.nodes || [];
+  const edges = g.edges || [];
+  const cycles = g.cycles || [];
+  document.getElementById('cgSub').textContent = `${g.files_indexed || 0} arquivos indexados (${g.reparsed_files || 0} re-parseados) · ${nodes.length} nós · ${edges.length} arestas`;
+  const cycEl = document.getElementById('cgCycles');
+  if (cycles.length) {
+    cycEl.style.color = '#b45309';
+    cycEl.textContent = `Ciclos detectados (Tarjan SCC): ${cycles.map(c => c.join(' ↔ ')).join(' | ')}`;
+  } else {
+    cycEl.style.color = '#15803d';
+    cycEl.textContent = 'Nenhum ciclo de dependência detectado no subgrafo.';
+  }
+  document.getElementById('cgBody').innerHTML = nodes.map(n => `
+    <tr>
+      <td class="mono">${esc(n.path)}</td>
+      <td class="mono"><strong>${Number(n.rank || 0).toFixed(4)}</strong></td>
+      <td class="mono" style="font-size:11px;color:var(--muted)">${(n.symbols || []).map(esc).join(', ') || '—'}</td>
+    </tr>
+  `).join('') || '<tr><td colspan="3" style="text-align:center;color:var(--muted);padding:20px">Nenhum arquivo indexado</td></tr>';
+  renderGraphSvg(nodes, edges);
+}
+
+function renderGraphSvg(nodes, edges) {
+  const svg = document.getElementById('cgSvg');
+  const top = nodes.slice(0, 20);
+  if (!top.length) { svg.innerHTML = ''; return; }
+  const W = 680, H = 360, cx = W / 2, cy = H / 2;
+  const rx = 245, ry = 132;
+  const pos = {};
+  top.forEach((n, i) => {
+    const a = (i / top.length) * Math.PI * 2 - Math.PI / 2;
+    pos[n.path] = { x: cx + Math.cos(a) * rx, y: cy + Math.sin(a) * ry, n };
+  });
+  let html = '<defs><marker id="arr" viewBox="0 0 10 10" refX="14" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="#94a3b8"/></marker></defs>';
+  edges.forEach(e => {
+    const a = pos[e.from], b = pos[e.to];
+    if (!a || !b) return;
+    const col = e.kind === 'imports' ? '#2563eb' : '#94a3b8';
+    html += `<line x1="${a.x.toFixed(1)}" y1="${a.y.toFixed(1)}" x2="${b.x.toFixed(1)}" y2="${b.y.toFixed(1)}" stroke="${col}" stroke-opacity="0.45" stroke-width="1.4" marker-end="url(#arr)"/>`;
+  });
+  top.forEach((n, i) => {
+    const p = pos[n.path];
+    const r = Math.max(7, Math.min(18, 7 + (n.rank || 0) * 65));
+    const fill = i < 3 ? '#2563eb' : '#0f766e';
+    const shortName = (n.path.split('/').pop() || n.path).slice(0, 18);
+    html += `<g><circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="${r.toFixed(1)}" fill="${fill}" fill-opacity="0.9" stroke="#fff" stroke-width="2"><title>${esc(n.path)} (rank=${n.rank})</title></circle><text x="${p.x.toFixed(1)}" y="${(p.y + r + 12).toFixed(1)}" text-anchor="middle" font-size="10" fill="#334155" font-family="ui-monospace,Consolas,monospace">${esc(shortName)}</text></g>`;
+  });
+  svg.innerHTML = html;
+}
+
+function renderContextHealth() {
+  const sh = DATA.session_health;
+  const runs = DATA.runs || [];
+  const lastPrep = [...runs].reverse().find(r => r.op === 'prepare' && r.prefix_cache_hit_ratio != null);
+  document.getElementById('ctxKv').textContent = lastPrep ? `${(lastPrep.prefix_cache_hit_ratio * 100).toFixed(0)}%` : 'N/A';
+  if (!sh || !sh.breakdown) {
+    document.getElementById('ctxH').textContent = '—';
+    document.getElementById('ctxBadge').textContent = 'Sem telemetria';
+    return;
+  }
+  const h = Number(sh.breakdown.health_score ?? sh.breakdown.h_total ?? 0);
+  const pct = Math.max(0, Math.min(100, h * 100));
+  document.getElementById('ctxH').textContent = h.toFixed(3);
+  const bar = document.getElementById('ctxHBar');
+  bar.style.width = `${pct.toFixed(1)}%`;
+  bar.style.background = h >= 0.7 ? '#16a34a' : h >= 0.55 ? '#d97706' : '#dc2626';
+  const sv = sh.solver || {};
+  const rec = sv.recommendation || {};
+  const action = rec.action || sv.action || 'continue';
+  const rem = rec.remaining_turns ?? sv.remaining_turns ?? '—';
+  document.getElementById('ctxNStar').textContent = sv.n_star ?? '—';
+  document.getElementById('ctxRem').textContent = rem;
+  document.getElementById('ctxFactor').textContent = sh.breakdown.dominant_factor || '—';
+  document.getElementById('ctxAction').textContent = `${action} (${sh.source || 'session'})`;
+  const badge = document.getElementById('ctxBadge');
+  badge.textContent = action;
+  badge.className = 'badge ' + (action === 'reset_now' ? 'b-expand' : 'b-prepare');
+}
+
+async function compileHandoff() {
+  const out = document.getElementById('handoffOut');
+  out.textContent = 'Compilando snapshot...';
+  const res = await fetch('/api/handoff', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ next_step: document.getElementById('handoffNext').value, max_tokens: 1500 })
+  });
+  const d = await res.json();
+  out.textContent = d.ok ? (d.handoff.markdown || JSON.stringify(d.handoff, null, 2)) : `Erro: ${d.error}`;
+}
+
+async function refreshSwarm() {
+  const res = await fetch('/api/swarm');
+  const d = await res.json();
+  const sess = d.sessions || [];
+  document.getElementById('swarmSessions').innerHTML = sess.map(s => `
+    <div class="feed-item">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
+        <strong class="mono">${esc(s.short_id)}</strong>
+        <div>
+          <span class="badge b-prepare">${esc(s.model || 'modelo')}</span>
+          ${s.swarm_calls ? `<span class="badge b-expand">swarm:${s.swarm_calls}</span>` : ''}
+          ${s.pctx_calls ? `<span class="badge b-restore">pctx:${s.pctx_calls}</span>` : ''}
+        </div>
+      </div>
+      <div style="font-size:12px;color:#334155;margin-top:4px">${esc(s.last_prompt || 'Sessão worker / sem prompt explícito')}</div>
+      <div style="font-size:11px;color:var(--muted);margin-top:4px">Msgs: <strong>${s.user_msgs}</strong> · Turns: <strong>${s.planner_turns}</strong> · Subagentes: <strong>${s.subagents}</strong></div>
+    </div>
+  `).join('') || '<div style="color:var(--muted)">Nenhuma sessão recente encontrada.</div>';
+
+  const bb = [...(d.blackboard || [])].reverse();
+  document.getElementById('bbSub').textContent = `seq atual: ${d.latest_seq || 0} · ${bb.length} entradas no workspace`;
+  document.getElementById('bbFeed').innerHTML = bb.map(e => `
+    <div class="feed-item ${esc(e.namespace)}">
+      <div style="display:flex;justify-content:space-between;align-items:center">
+        <span><span class="badge b-stage">#${e.seq}</span> <strong>${esc(e.key)}</strong></span>
+        <span class="badge b-prepare">${esc(e.namespace)} · ${esc(e.agent_id)}</span>
+      </div>
+      <div style="margin-top:5px;font-size:12px;color:#1e293b">${esc(e.value)}</div>
+    </div>
+  `).join('') || '<div style="color:var(--muted)">Blackboard vazio neste workspace.</div>';
+}
+
+async function postMemoryNote() {
+  const key = document.getElementById('bbKey').value.trim();
+  const ns = document.getElementById('bbNs').value;
+  const value = document.getElementById('bbVal').value.trim();
+  if (!key || !value) return;
+  const res = await fetch('/api/memory', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ key, namespace: ns, value })
+  });
+  const d = await res.json();
+  if (d.ok) {
+    document.getElementById('bbKey').value = '';
+    document.getElementById('bbVal').value = '';
+    await refreshSwarm();
+  }
 }
 
 window.addEventListener('resize', renderLineChart);
+loadWorkspaces();
 refresh();
 startTimer();
 </script>

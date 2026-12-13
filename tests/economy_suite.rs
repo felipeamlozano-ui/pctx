@@ -212,3 +212,31 @@ fn t10_metrics_jsonl_records_telemetry_and_dashboard_compat() {
     assert_eq!(rows[1].op, "expand");
     assert_eq!(rows[2].op, "restore");
 }
+
+#[test]
+fn t11_mcp_prepare_payload_is_compact_and_inline() {
+    let ws = TempWs::new("t11");
+    for i in 0..20 {
+        let mut body = String::new();
+        for j in 0..12 {
+            body.push_str(&format!("pub fn func_{i}_{j}() {{}}\n"));
+        }
+        ws.write(&format!("src/mod_{i}.rs"), &body);
+    }
+    let mut ctx = ws.ctx();
+    ctx.profile.budget_bytes = 2560;
+
+    let pkg = prepare("Analise os módulos com sk-SecretToken1234567890", &ctx).expect("prepare");
+    let json_str = pctx::mcp::format_prepare_compact(&pkg);
+    assert!(
+        json_str.len() <= 3500,
+        "MCP prepare payload too large: {} bytes",
+        json_str.len()
+    );
+    let parsed: serde_json::Value = serde_json::from_str(&json_str).expect("valid json");
+    assert!(parsed.get("refined_prompt").is_some());
+    assert!(parsed.get("placeholders").is_some());
+    assert!(parsed.get("saved_pct").is_some());
+    assert!(parsed.get("index").is_some());
+    assert!(parsed.get("context_summary").is_none());
+}

@@ -4,11 +4,15 @@ use std::path::{Path, PathBuf};
 use clap::{Parser, Subcommand};
 use serde_json::{json, Value};
 
+use pctx::brain::hook::{
+    evaluate_read_guard, read_stdin_json_if_piped, resolve_workspace, run_checkpoint, run_index,
+    run_post_edit, run_session_start_hook,
+};
 use pctx::context::{
     compile_workspace_handoff, expand_file, load_profile, prepare, record_session_turn,
 };
 use pctx::core::math::TurnTelemetry;
-use pctx::mcp::run_stdio_server;
+use pctx::mcp::{run_stdio_server_with_profile, McpProfile};
 use pctx::types::Ctx;
 use pctx::web::serve_panel;
 
@@ -39,7 +43,14 @@ enum Command {
         #[arg(long, default_value_t = 45)]
         lines: usize,
     },
-    ServeMcp,
+    ServeMcp {
+        #[arg(long, default_value = "minimal")]
+        profile: String,
+    },
+    Hook {
+        #[command(subcommand)]
+        sub: HookCommand,
+    },
     Panel {
         #[arg(long, default_value_t = 7878)]
         port: u16,
@@ -66,13 +77,54 @@ enum Command {
     },
 }
 
-#[tokio::main]
-async fn main() {
-    tracing_subscriber::fmt::init();
+#[derive(Subcommand)]
+enum HookCommand {
+    SessionStart {
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        #[arg(long, default_value_t = 400)]
+        budget: usize,
+    },
+    Index {
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+    },
+    PostEdit {
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        #[arg(long)]
+        file: Option<PathBuf>,
+    },
+    Checkpoint {
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        #[arg(long, default_value_t = 5)]
+        keep: usize,
+    },
+    Stop {
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        #[arg(long, default_value_t = 5)]
+        keep: usize,
+    },
+    ReadGuard {
+        #[arg(long, default_value_t = 400)]
+        cap: usize,
+    },
+}
+
+fn main() {
     let cli = Cli::parse();
     let rules_dir = cli
         .rules
         .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("rules"));
+
+    if let Command::Hook { sub } = cli.cmd {
+        run_hook_command(sub);
+        return;
+    }
+
+    tracing_subscriber::fmt::init();
 
     match cli.cmd {
         Command::Prepare { prompt, artifact } => {
@@ -94,12 +146,15 @@ async fn main() {
                 }
             }
         }
-        Command::ServeMcp => {
-            run_stdio_server(cli.workspace, rules_dir).expect("mcp server failed");
+        Command::ServeMcp { profile } => {
+            let mcp_profile = McpProfile::parse(&profile);
+            run_stdio_server_with_profile(cli.workspace, rules_dir, mcp_profile)
+                .expect("mcp server failed");
         }
+        Command::Hook { .. } => unreachable!("handled before tokio"),
         Command::Panel { port } => {
-            serve_panel(cli.workspace, rules_dir, port)
-                .await
+            let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+            rt.block_on(serve_panel(cli.workspace, rules_dir, port))
                 .expect("panel failed");
         }
         Command::Setup { auto_rule } => {
@@ -235,6 +290,58 @@ fn run_setup(rules_dir: &Path, auto_rule: bool) {
     println!("  mcp    : {}", mcp_path.display());
     if auto_rule {
         println!("  rule   : {}", agy_cfg.join("GEMINI.md").display());
+    }
+}
+
+fn run_hook_command(sub: HookCommand) {
+    match sub {
+        HookCommand::SessionStart { workspace, budget } => {
+            let stdin_json = if workspace.is_none() {
+                read_stdin_json_if_piped()
+            } else {
+                None
+            };
+            let ws = resolve_workspace(workspace.as_deref(), stdin_json.as_ref());
+            match run_session_start_hook(&ws, budget) {
+                Ok(val) => println!("{}", serde_json::to_string(&val).unwrap_or_else(|_| "{}".into())),
+                Err(_) => println!("{{}}"),
+            }
+        }
+        HookCommand::Index { workspace } => {
+            let ws = resolve_workspace(workspace.as_deref(), None);
+            let _ = run_index(&ws);
+        }
+        HookCommand::PostEdit { workspace, file } => {
+            let stdin_json = if file.is_none() || workspace.is_none() {
+                read_stdin_json_if_piped()
+            } else {
+                None
+            };
+            let ws = resolve_workspace(workspace.as_deref(), stdin_json.as_ref());
+            let _ = run_post_edit(&ws, file.as_deref(), stdin_json.as_ref());
+            println!("{{}}");
+        }
+        HookCommand::Checkpoint { workspace, keep } => {
+            let stdin_json = read_stdin_json_if_piped();
+            let ws = resolve_workspace(workspace.as_deref(), stdin_json.as_ref());
+            let _ = run_checkpoint(&ws, "checkpoint", stdin_json.as_ref(), keep);
+            println!("{{}}");
+        }
+        HookCommand::Stop { workspace, keep } => {
+            let stdin_json = read_stdin_json_if_piped();
+            let ws = resolve_workspace(workspace.as_deref(), stdin_json.as_ref());
+            let _ = run_checkpoint(&ws, "stop", stdin_json.as_ref(), keep);
+            println!("{{}}");
+        }
+        HookCommand::ReadGuard { cap } => {
+            if let Some(val) = read_stdin_json_if_piped() {
+                if let Some(deny) = evaluate_read_guard(&val, cap) {
+                    println!("{}", serde_json::to_string(&deny).unwrap_or_else(|_| "{\"decision\":\"allow\"}".into()));
+                    return;
+                }
+            }
+            println!("{{\"decision\":\"allow\"}}");
+        }
     }
 }
 

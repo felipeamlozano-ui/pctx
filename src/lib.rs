@@ -1,3 +1,4 @@
+pub mod brain;
 pub mod compiler;
 pub mod context;
 pub mod core;
