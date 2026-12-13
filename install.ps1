@@ -1,49 +1,23 @@
 $ErrorActionPreference = "Stop"
 
-$RepoUrl = "https://github.com/felipeamlozano-ui/pctx.git"
-$InstallRoot = Join-Path $env:USERPROFILE ".pctx"
-$SrcDir = Join-Path $InstallRoot "src"
-$BinDir = Join-Path $InstallRoot "bin"
-
-Write-Host "[pctx] Instalando em $InstallRoot..." -ForegroundColor Cyan
-
-if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
-    Write-Error "Rust/Cargo nao encontrado. Instale em https://rustup.rs/ e tente novamente."
-}
-if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
-    Write-Error "Git nao encontrado. Instale o Git e tente novamente."
-}
+$Root = $PSScriptRoot
+$BinDir = Join-Path $env:USERPROFILE ".gemini\bin"
+$Dest = Join-Path $BinDir "pctx.exe"
 
 New-Item -ItemType Directory -Force -Path $BinDir | Out-Null
 
-if (Test-Path (Join-Path $SrcDir ".git")) {
-    Write-Host "[pctx] Atualizando repositorio existente..." -ForegroundColor Yellow
-    git -C $SrcDir pull --ff-only
-} else {
-    Write-Host "[pctx] Clonando $RepoUrl..." -ForegroundColor Yellow
-    git clone $RepoUrl $SrcDir
-}
-
-Write-Host "[pctx] Compilando binario release (opt-level=3, thin LTO)..." -ForegroundColor Yellow
-Push-Location $SrcDir
+Push-Location $Root
 try {
     cargo build --release
 } finally {
     Pop-Location
 }
 
-$BinExe = Join-Path $BinDir "pctx.exe"
-Copy-Item -Force (Join-Path $SrcDir "target\release\pctx.exe") $BinExe
-Copy-Item -Recurse -Force (Join-Path $SrcDir "rules") (Join-Path $InstallRoot "rules")
-
-& $BinExe --rules (Join-Path $InstallRoot "rules") setup
-
-$UserPath = [Environment]::GetEnvironmentVariable("Path", "User")
-if ($UserPath -notlike "*$BinDir*") {
-    [Environment]::SetEnvironmentVariable("Path", "$UserPath;$BinDir", "User")
-    $env:Path = "$env:Path;$BinDir"
-    Write-Host "[pctx] Adicionado $BinDir ao PATH do usuario." -ForegroundColor Green
+$Src = Join-Path $Root "target\release\pctx.exe"
+try {
+    Copy-Item -Force $Src $Dest
+    Write-Host "[pctx] Instalado em $Dest" -ForegroundColor Green
+} catch {
+    Write-Warning "[pctx] Nao foi possivel sobrescrever $Dest (processo em uso). Feche o Antigravity/MCP e rode novamente."
+    exit 1
 }
-
-Write-Host "[pctx] Concluido! Teste com: pctx --help" -ForegroundColor Green
-Write-Host "[pctx] Painel web: pctx --workspace <seu-repo> panel --port 7878" -ForegroundColor Cyan

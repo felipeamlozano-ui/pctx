@@ -118,3 +118,82 @@ pub trait CacheStore<K, V>: Send + Sync {
         self.len() == 0
     }
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EdgeKind {
+    Calls,
+    Imports,
+    Defines,
+    References,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GraphNode {
+    pub path: String,
+    pub rank: f64,
+    pub symbols: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GraphEdge {
+    pub from: String,
+    pub to: String,
+    pub kind: EdgeKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GraphQueryResult {
+    pub nodes: Vec<GraphNode>,
+    pub edges: Vec<GraphEdge>,
+    pub cycles: Vec<Vec<String>>,
+    pub files_indexed: usize,
+    pub reparsed_files: usize,
+}
+
+/// Abstraction for incremental CodeGraph querying and PageRank ranking.
+pub trait CodeGraphStore: Send + Sync {
+    fn query_subgraph(
+        &self,
+        seeds: &[String],
+        depth: usize,
+        max_bytes: usize,
+    ) -> Result<GraphQueryResult>;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryEntry {
+    pub seq: u64,
+    pub agent_id: String,
+    pub namespace: String,
+    pub key: String,
+    pub value: String,
+    pub blake3_hash: String,
+    pub ttl_turns: Option<u64>,
+    pub score: u64,
+}
+
+/// Abstraction for shared swarm blackboard & delta-synchronized memory.
+pub trait SharedMemoryStore: Send + Sync {
+    fn put(
+        &self,
+        agent_id: &str,
+        namespace: &str,
+        key: &str,
+        value: &str,
+        ttl_turns: Option<u64>,
+    ) -> Result<u64>;
+    fn sync(
+        &self,
+        since_seq: u64,
+        namespace: Option<&str>,
+        max_bytes: usize,
+    ) -> Result<(u64, Vec<MemoryEntry>)>;
+    fn search(
+        &self,
+        query: &str,
+        namespace: Option<&str>,
+        limit: usize,
+        max_bytes: usize,
+    ) -> Result<Vec<MemoryEntry>>;
+}

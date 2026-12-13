@@ -4,12 +4,20 @@ use std::path::{Path, PathBuf};
 use clap::{Parser, Subcommand};
 use serde_json::{json, Value};
 
+use pctx::brain::hook::{
+    evaluate_read_guard, read_stdin_json_if_piped, resolve_workspace, run_checkpoint, run_index,
+    run_post_edit, run_session_start_hook_with_vault,
+};
+use pctx::brain::store::{format_recall_compact, BrainStore, RecallKind};
 use pctx::context::{
     compile_workspace_handoff, expand_file, load_profile, prepare, record_session_turn,
 };
 use pctx::core::math::TurnTelemetry;
-use pctx::mcp::run_stdio_server;
+use pctx::mcp::{run_stdio_server_with_profile, McpProfile};
 use pctx::types::Ctx;
+use pctx::vault::ops::{append_checkpoint_atomic, brief_for_role, recall_vault};
+use pctx::vault::resolve_vault_dir;
+use pctx::vault::sync::sync_vault;
 use pctx::web::serve_panel;
 
 const EMBEDDED_SKILL: &str = include_str!("../skills/pctx/SKILL.md");
@@ -39,7 +47,14 @@ enum Command {
         #[arg(long, default_value_t = 45)]
         lines: usize,
     },
-    ServeMcp,
+    ServeMcp {
+        #[arg(long, default_value = "minimal")]
+        profile: String,
+    },
+    Hook {
+        #[command(subcommand)]
+        sub: HookCommand,
+    },
     Panel {
         #[arg(long, default_value_t = 7878)]
         port: u16,
@@ -64,15 +79,91 @@ enum Command {
         #[arg(long, default_value_t = 1500)]
         max_tokens: usize,
     },
+    Sync {
+        #[arg(long)]
+        vault: Option<PathBuf>,
+    },
+    Brief {
+        #[arg(long)]
+        role: String,
+        #[arg(long, default_value_t = 350)]
+        budget: usize,
+        #[arg(long)]
+        vault: Option<PathBuf>,
+    },
+    Checkpoint {
+        #[arg(long)]
+        role: String,
+        #[arg(long)]
+        summary: Option<String>,
+        #[arg(long)]
+        next_step: Option<String>,
+        #[arg(long)]
+        vault: Option<PathBuf>,
+    },
+    Recall {
+        query: String,
+        #[arg(long)]
+        role: Option<String>,
+        #[arg(long, default_value_t = 5)]
+        limit: usize,
+        #[arg(long)]
+        vault: Option<PathBuf>,
+    },
 }
 
-#[tokio::main]
-async fn main() {
-    tracing_subscriber::fmt::init();
+#[derive(Subcommand)]
+enum HookCommand {
+    SessionStart {
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        #[arg(long, default_value_t = 400)]
+        budget: usize,
+        #[arg(long)]
+        sync_vault: bool,
+        #[arg(long)]
+        role: Option<String>,
+    },
+    Index {
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+    },
+    PostEdit {
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        #[arg(long)]
+        file: Option<PathBuf>,
+    },
+    Checkpoint {
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        #[arg(long, default_value_t = 5)]
+        keep: usize,
+    },
+    Stop {
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        #[arg(long, default_value_t = 5)]
+        keep: usize,
+    },
+    ReadGuard {
+        #[arg(long, default_value_t = 400)]
+        cap: usize,
+    },
+}
+
+fn main() {
     let cli = Cli::parse();
     let rules_dir = cli
         .rules
         .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("rules"));
+
+    if let Command::Hook { sub } = cli.cmd {
+        run_hook_command(sub);
+        return;
+    }
+
+    tracing_subscriber::fmt::init();
 
     match cli.cmd {
         Command::Prepare { prompt, artifact } => {
@@ -94,12 +185,15 @@ async fn main() {
                 }
             }
         }
-        Command::ServeMcp => {
-            run_stdio_server(cli.workspace, rules_dir).expect("mcp server failed");
+        Command::ServeMcp { profile } => {
+            let mcp_profile = McpProfile::parse(&profile);
+            run_stdio_server_with_profile(cli.workspace, rules_dir, mcp_profile)
+                .expect("mcp server failed");
         }
+        Command::Hook { .. } => unreachable!("handled before tokio"),
         Command::Panel { port } => {
-            serve_panel(cli.workspace, rules_dir, port)
-                .await
+            let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+            rt.block_on(serve_panel(cli.workspace, rules_dir, port))
                 .expect("panel failed");
         }
         Command::Setup { auto_rule } => {
@@ -134,6 +228,64 @@ async fn main() {
             let art = compile_workspace_handoff(&cli.workspace, &next_step, max_tokens)
                 .expect("handoff failed");
             println!("{}", art.markdown);
+        }
+        Command::Sync { vault } => {
+            let vdir = resolve_vault_dir(vault.as_deref());
+            let mut store = BrainStore::open(&cli.workspace).expect("open brain.db");
+            let stats = sync_vault(store.conn_mut(), &vdir).expect("vault sync failed");
+            println!("{}", serde_json::to_string(&stats).expect("json"));
+        }
+        Command::Brief {
+            role,
+            budget,
+            vault,
+        } => {
+            let vdir = resolve_vault_dir(vault.as_deref());
+            let store = BrainStore::open_readonly(&cli.workspace).expect("open brain.db");
+            let out = brief_for_role(store.conn(), &role, budget).unwrap_or_else(|_| {
+                let mut rw = BrainStore::open(&cli.workspace).expect("open brain.db");
+                let _ = sync_vault(rw.conn_mut(), &vdir);
+                brief_for_role(rw.conn(), &role, budget).expect("brief failed")
+            });
+            println!("{out}");
+        }
+        Command::Checkpoint {
+            role,
+            summary,
+            next_step,
+            vault,
+        } => {
+            let vdir = resolve_vault_dir(vault.as_deref());
+            let sum = summary.unwrap_or_else(|| "Checkpoint registrado via CLI".to_string());
+            let mut store = BrainStore::open(&cli.workspace).expect("open brain.db");
+            let path = append_checkpoint_atomic(
+                store.conn_mut(),
+                &vdir,
+                &role,
+                &sum,
+                next_step.as_deref(),
+            )
+            .expect("checkpoint failed");
+            println!("{}", path.display());
+        }
+        Command::Recall {
+            query,
+            role,
+            limit,
+            vault: _,
+        } => {
+            let store = BrainStore::open_readonly(&cli.workspace).expect("open brain.db");
+            let vhits = recall_vault(store.conn(), &query, role.as_deref(), limit)
+                .expect("vault recall failed");
+            for h in &vhits {
+                println!("[{}] {} — {}", h.scope, h.doc_path, h.summary);
+            }
+            if vhits.is_empty() {
+                let res = store
+                    .recall(&query, RecallKind::Both, limit, true)
+                    .expect("brain recall failed");
+                println!("{}", format_recall_compact(&res));
+            }
         }
     }
 }
@@ -235,6 +387,63 @@ fn run_setup(rules_dir: &Path, auto_rule: bool) {
     println!("  mcp    : {}", mcp_path.display());
     if auto_rule {
         println!("  rule   : {}", agy_cfg.join("GEMINI.md").display());
+    }
+}
+
+fn run_hook_command(sub: HookCommand) {
+    match sub {
+        HookCommand::SessionStart {
+            workspace,
+            budget,
+            sync_vault,
+            role,
+        } => {
+            let stdin_json = if workspace.is_none() {
+                read_stdin_json_if_piped()
+            } else {
+                None
+            };
+            let ws = resolve_workspace(workspace.as_deref(), stdin_json.as_ref());
+            match run_session_start_hook_with_vault(&ws, budget, sync_vault, role.as_deref()) {
+                Ok(val) => println!("{}", serde_json::to_string(&val).unwrap_or_else(|_| "{}".into())),
+                Err(_) => println!("{{}}"),
+            }
+        }
+        HookCommand::Index { workspace } => {
+            let ws = resolve_workspace(workspace.as_deref(), None);
+            let _ = run_index(&ws);
+        }
+        HookCommand::PostEdit { workspace, file } => {
+            let stdin_json = if file.is_none() || workspace.is_none() {
+                read_stdin_json_if_piped()
+            } else {
+                None
+            };
+            let ws = resolve_workspace(workspace.as_deref(), stdin_json.as_ref());
+            let _ = run_post_edit(&ws, file.as_deref(), stdin_json.as_ref());
+            println!("{{}}");
+        }
+        HookCommand::Checkpoint { workspace, keep } => {
+            let stdin_json = read_stdin_json_if_piped();
+            let ws = resolve_workspace(workspace.as_deref(), stdin_json.as_ref());
+            let _ = run_checkpoint(&ws, "checkpoint", stdin_json.as_ref(), keep);
+            println!("{{}}");
+        }
+        HookCommand::Stop { workspace, keep } => {
+            let stdin_json = read_stdin_json_if_piped();
+            let ws = resolve_workspace(workspace.as_deref(), stdin_json.as_ref());
+            let _ = run_checkpoint(&ws, "stop", stdin_json.as_ref(), keep);
+            println!("{{}}");
+        }
+        HookCommand::ReadGuard { cap } => {
+            if let Some(val) = read_stdin_json_if_piped() {
+                if let Some(deny) = evaluate_read_guard(&val, cap) {
+                    println!("{}", serde_json::to_string(&deny).unwrap_or_else(|_| "{\"decision\":\"allow\"}".into()));
+                    return;
+                }
+            }
+            println!("{{\"decision\":\"allow\"}}");
+        }
     }
 }
 

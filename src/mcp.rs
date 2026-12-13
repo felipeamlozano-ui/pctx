@@ -5,15 +5,47 @@ use std::time::Instant;
 
 use serde_json::{json, Value};
 
+use crate::brain::hook::is_valid_project_root;
+use crate::brain::store::{format_recall_compact, BrainStore, RecallKind, RememberInput};
 use crate::context::{
     compile_workspace_handoff, expand_file, load_profile, log_restore_metric, prepare,
-    record_session_turn,
+    record_session_turn, PreparedPackage,
 };
+use crate::core::graph::query_workspace_graph;
 use crate::core::math::TurnTelemetry;
+use crate::core::memory::{mem_put, mem_search, mem_sync};
 use crate::stages::restore::RestoreStage;
 use crate::types::{Ctx, Intent, Result, RunMetric, TaskKind};
+use crate::vault::ops::{
+    append_checkpoint_atomic, board_for_role, recall_vault, skill_get, skill_match,
+    update_task_atomic,
+};
+use crate::vault::resolve_vault_dir;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum McpProfile {
+    Minimal,
+    Full,
+}
+
+impl McpProfile {
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "full" => Self::Full,
+            _ => Self::Minimal,
+        }
+    }
+}
 
 pub fn run_stdio_server(default_workspace: PathBuf, rules_dir: PathBuf) -> Result<()> {
+    run_stdio_server_with_profile(default_workspace, rules_dir, McpProfile::Minimal)
+}
+
+pub fn run_stdio_server_with_profile(
+    default_workspace: PathBuf,
+    rules_dir: PathBuf,
+    profile: McpProfile,
+) -> Result<()> {
     let stdin = io::stdin();
     let mut stdout = io::stdout();
 
@@ -42,7 +74,7 @@ pub fn run_stdio_server(default_workspace: PathBuf, rules_dir: PathBuf) -> Resul
             "tools/list" => json!({
                 "jsonrpc": "2.0",
                 "id": id,
-                "result": { "tools": tool_schemas() }
+                "result": { "tools": tool_schemas(profile) }
             }),
             "tools/call" => {
                 let params = req.get("params").cloned().unwrap_or(Value::Null);
@@ -64,8 +96,120 @@ pub fn run_stdio_server(default_workspace: PathBuf, rules_dir: PathBuf) -> Resul
     Ok(())
 }
 
-fn tool_schemas() -> Value {
-    json!([
+pub fn tool_schemas(profile: McpProfile) -> Value {
+    let minimal = vec![
+        json!({
+            "name": "pctx_recall",
+            "description": "Search cross-session episodic memories and incremental AST symbols separately via SQLite FTS5.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string" },
+                    "workspace": {
+                        "type": "string",
+                        "description": "Absolute path to the current project workspace root"
+                    },
+                    "kind": { "type": "string", "enum": ["memory", "symbol", "both", "vault"] },
+                    "role": { "type": "string", "description": "Optional role scope filter (core + role:<cargo>)" },
+                    "limit": { "type": "integer" },
+                    "include_stale": { "type": "boolean" }
+                },
+                "required": ["query", "workspace"]
+            }
+        }),
+        json!({
+            "name": "pctx_skill_match",
+            "description": "Route a prompt to the top-k matching skills from the Obsidian Vault via exact name or FTS5 triggers. Pass full=true to load complete Markdown bodies.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "prompt": { "type": "string" },
+                    "workspace": { "type": "string" },
+                    "k": { "type": "integer" },
+                    "full": { "type": "boolean" }
+                },
+                "required": ["prompt", "workspace"]
+            }
+        }),
+        json!({
+            "name": "pctx_skill_get",
+            "description": "Load the complete Markdown workflow and assets_dir of a specific skill by exact name or id.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string" },
+                    "workspace": { "type": "string" }
+                },
+                "required": ["id", "workspace"]
+            }
+        }),
+        json!({
+            "name": "pctx_board",
+            "description": "Read open/done tasks from the Obsidian Vault board, strictly isolated by role.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "workspace": { "type": "string" },
+                    "role": { "type": "string" },
+                    "include_done": { "type": "boolean" }
+                },
+                "required": ["workspace"]
+            }
+        }),
+        json!({
+            "name": "pctx_task_update",
+            "description": "Atomically toggle a task checkbox (- [ ] / - [x]) in the role's Obsidian tasks.md.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "workspace": { "type": "string" },
+                    "role": { "type": "string" },
+                    "task_id": { "type": "string" },
+                    "done": { "type": "boolean" }
+                },
+                "required": ["workspace", "role", "task_id", "done"]
+            }
+        }),
+        json!({
+            "name": "pctx_handoff",
+            "description": "Persist a role checkpoint in Obsidian handoff.md or compile workspace handoff snapshot.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "workspace": { "type": "string" },
+                    "role": { "type": "string" },
+                    "summary": { "type": "string" },
+                    "next_step": { "type": "string" },
+                    "max_tokens": { "type": "integer" }
+                }
+            }
+        }),
+        json!({
+            "name": "pctx_remember",
+            "description": "Persist a compact cross-session decision, bugfix, architecture note, or convention with file staleness tracking.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "category": { "type": "string", "enum": ["decision", "bugfix", "architecture", "convention"] },
+                    "title": { "type": "string" },
+                    "summary": { "type": "string" },
+                    "related_files": { "type": "array", "items": { "type": "string" } },
+                    "workspace": {
+                        "type": "string",
+                        "description": "Absolute path to the current project workspace root"
+                    }
+                },
+                "required": ["category", "title", "summary", "workspace"]
+            }
+        }),
+    ];
+
+    if profile == McpProfile::Minimal {
+        return Value::Array(minimal);
+    }
+
+    let mut all = minimal;
+    let legacy = json!([
         {
             "name": "pctx_prepare",
             "description": "Refine prompt, redact secrets, and pack budget-capped workspace symbol index.",
@@ -144,11 +288,77 @@ fn tool_schemas() -> Value {
                     "max_tokens": { "type": "integer" }
                 }
             }
+        },
+        {
+            "name": "pctx_graph_query",
+            "description": "Query the incremental Tree-sitter + PageRank CodeGraph for relevant files, dependencies, and cycles within a byte budget.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "workspace": { "type": "string" },
+                    "seeds": { "type": "array", "items": { "type": "string" } },
+                    "depth": { "type": "integer" },
+                    "max_bytes": { "type": "integer" }
+                }
+            }
+        },
+        {
+            "name": "pctx_mem_put",
+            "description": "Write a compact finding, decision, or file claim to the shared swarm blackboard (redb) and return its monotonic seq.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "workspace": { "type": "string" },
+                    "agent_id": { "type": "string" },
+                    "namespace": { "type": "string" },
+                    "key": { "type": "string" },
+                    "value": { "type": "string" },
+                    "ttl_turns": { "type": "integer" }
+                },
+                "required": ["key", "value"]
+            }
+        },
+        {
+            "name": "pctx_mem_sync",
+            "description": "Sync delta entries from the shared swarm blackboard since since_seq, or search entries by query.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "workspace": { "type": "string" },
+                    "since_seq": { "type": "integer" },
+                    "namespace": { "type": "string" },
+                    "query": { "type": "string" },
+                    "max_bytes": { "type": "integer" }
+                }
+            }
         }
-    ])
+    ]);
+    if let Some(arr) = legacy.as_array() {
+        all.extend(arr.iter().cloned());
+    }
+    Value::Array(all)
 }
 
-fn dispatch_tool(name: &str, args: &Value, default_ws: &Path, rules_dir: &Path) -> Value {
+fn require_valid_workspace(args: &Value) -> std::result::Result<PathBuf, String> {
+    let raw = args
+        .get("workspace")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            "error: 'workspace' is required. Pass the absolute path to the current project workspace root (e.g. from [pctx brain | workspace=...]).".to_string()
+        })?;
+    let path = PathBuf::from(raw);
+    if !path.is_dir() || !is_valid_project_root(&path) {
+        return Err(format!(
+            "error: invalid 'workspace' '{}'. Pass an absolute path to a valid project root (containing .git, Cargo.toml, pyproject.toml, pubspec.yaml, package.json, AGENTS.md, etc.).",
+            raw
+        ));
+    }
+    Ok(path)
+}
+
+pub fn dispatch_tool(name: &str, args: &Value, default_ws: &Path, rules_dir: &Path) -> Value {
     let ws = args
         .get("workspace")
         .and_then(Value::as_str)
@@ -156,6 +366,155 @@ fn dispatch_tool(name: &str, args: &Value, default_ws: &Path, rules_dir: &Path) 
         .unwrap_or_else(|| default_ws.to_path_buf());
 
     match name {
+        "pctx_recall" => {
+            let ws = match require_valid_workspace(args) {
+                Ok(p) => p,
+                Err(msg) => return text_result(&msg),
+            };
+            let query = args.get("query").and_then(Value::as_str).unwrap_or("");
+            let kind_str = args.get("kind").and_then(Value::as_str).unwrap_or("both");
+            let role = args.get("role").and_then(Value::as_str);
+            let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(5) as usize;
+            let include_stale = args
+                .get("include_stale")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            if kind_str.eq_ignore_ascii_case("vault") {
+                match BrainStore::open_readonly(&ws)
+                    .and_then(|s| recall_vault(s.conn(), query, role, limit))
+                {
+                    Ok(hits) => text_result(&serde_json::to_string_pretty(&hits).unwrap_or_default()),
+                    Err(e) => text_result(&format!("error: {e}")),
+                }
+            } else {
+                let kind = RecallKind::parse(kind_str);
+                match BrainStore::open(&ws).and_then(|mut s| {
+                    if s.is_index_empty() {
+                        let _ = s.index_workspace()?;
+                    }
+                    let res = s.recall(query, kind, limit, include_stale)?;
+                    let vhits = recall_vault(s.conn(), query, role, limit).unwrap_or_default();
+                    Ok((res, vhits))
+                }) {
+                    Ok((res, vhits)) => {
+                        let mut out = format_recall_compact(&res);
+                        if !vhits.is_empty() {
+                            out.push_str("\n## Vault\n");
+                            for h in vhits {
+                                out.push_str(&format!("[{}] {} — {}\n", h.scope, h.doc_path, h.summary));
+                            }
+                        }
+                        text_result(&out)
+                    }
+                    Err(e) => text_result(&format!("error: {e}")),
+                }
+            }
+        }
+        "pctx_skill_match" => {
+            let ws = match require_valid_workspace(args) {
+                Ok(p) => p,
+                Err(msg) => return text_result(&msg),
+            };
+            let prompt = args.get("prompt").and_then(Value::as_str).unwrap_or("");
+            let k = args.get("k").and_then(Value::as_u64).unwrap_or(3) as usize;
+            let full = args.get("full").and_then(Value::as_bool).unwrap_or(false);
+            let vdir = resolve_vault_dir(None);
+            match BrainStore::open_readonly(&ws)
+                .and_then(|s| skill_match(s.conn(), &vdir, prompt, k, full))
+            {
+                Ok(hits) => text_result(&serde_json::to_string_pretty(&hits).unwrap_or_default()),
+                Err(e) => text_result(&format!("error: {e}")),
+            }
+        }
+        "pctx_skill_get" => {
+            let ws = match require_valid_workspace(args) {
+                Ok(p) => p,
+                Err(msg) => return text_result(&msg),
+            };
+            let id = args.get("id").and_then(Value::as_str).unwrap_or("");
+            let vdir = resolve_vault_dir(None);
+            match BrainStore::open_readonly(&ws).and_then(|s| skill_get(s.conn(), &vdir, id)) {
+                Ok(hit) => text_result(&serde_json::to_string_pretty(&hit).unwrap_or_default()),
+                Err(e) => text_result(&format!("error: {e}")),
+            }
+        }
+        "pctx_board" => {
+            let ws = match require_valid_workspace(args) {
+                Ok(p) => p,
+                Err(msg) => return text_result(&msg),
+            };
+            let role = args.get("role").and_then(Value::as_str);
+            let include_done = args
+                .get("include_done")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            match BrainStore::open_readonly(&ws)
+                .and_then(|s| board_for_role(s.conn(), role, include_done))
+            {
+                Ok(tasks) => text_result(&serde_json::to_string_pretty(&tasks).unwrap_or_default()),
+                Err(e) => text_result(&format!("error: {e}")),
+            }
+        }
+        "pctx_task_update" => {
+            let ws = match require_valid_workspace(args) {
+                Ok(p) => p,
+                Err(msg) => return text_result(&msg),
+            };
+            let role = args.get("role").and_then(Value::as_str).unwrap_or("");
+            let task_id = args.get("task_id").and_then(Value::as_str).unwrap_or("");
+            let done = args.get("done").and_then(Value::as_bool).unwrap_or(true);
+            let vdir = resolve_vault_dir(None);
+            match BrainStore::open(&ws)
+                .and_then(|mut s| update_task_atomic(s.conn_mut(), &vdir, role, task_id, done))
+            {
+                Ok(line) => text_result(&json!({ "ok": true, "line": line }).to_string()),
+                Err(e) => text_result(&format!("error: {e}")),
+            }
+        }
+        "pctx_remember" => {
+            let ws = match require_valid_workspace(args) {
+                Ok(p) => p,
+                Err(msg) => return text_result(&msg),
+            };
+            let category = args
+                .get("category")
+                .and_then(Value::as_str)
+                .unwrap_or("decision")
+                .to_string();
+            let title = args
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let summary = args
+                .get("summary")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let related_files: Vec<String> = args
+                .get("related_files")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(ToString::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            match BrainStore::open(&ws).and_then(|mut s| {
+                s.remember(RememberInput {
+                    workspace: ws.to_string_lossy().to_string(),
+                    session_id: "mcp".to_string(),
+                    category,
+                    title,
+                    summary,
+                    related_files,
+                })
+            }) {
+                Ok(id) => text_result(&json!({ "ok": true, "id": id }).to_string()),
+                Err(e) => text_result(&format!("error: {e}")),
+            }
+        }
         "pctx_prepare" => {
             let prompt = args.get("prompt").and_then(Value::as_str).unwrap_or("");
             let ctx = Ctx {
@@ -165,7 +524,7 @@ fn dispatch_tool(name: &str, args: &Value, default_ws: &Path, rules_dir: &Path) 
                 profile: load_profile(rules_dir),
             };
             match prepare(prompt, &ctx) {
-                Ok(pkg) => text_result(&serde_json::to_string_pretty(&pkg).unwrap_or_default()),
+                Ok(pkg) => text_result(&format_prepare_compact(&pkg)),
                 Err(e) => text_result(&format!("error: {e}")),
             }
         }
@@ -240,13 +599,94 @@ fn dispatch_tool(name: &str, args: &Value, default_ws: &Path, rules_dir: &Path) 
                 .get("next_step")
                 .and_then(Value::as_str)
                 .unwrap_or("Continue next task");
-            let max_tokens = args
-                .get("max_tokens")
+            if let Some(role) = args.get("role").and_then(Value::as_str) {
+                let ws = match require_valid_workspace(args) {
+                    Ok(p) => p,
+                    Err(msg) => return text_result(&msg),
+                };
+                let summary = args
+                    .get("summary")
+                    .and_then(Value::as_str)
+                    .unwrap_or(next_step);
+                let vdir = resolve_vault_dir(None);
+                match BrainStore::open(&ws).and_then(|mut s| {
+                    append_checkpoint_atomic(s.conn_mut(), &vdir, role, summary, Some(next_step))
+                }) {
+                    Ok(path) => text_result(
+                        &json!({ "ok": true, "handoff_path": path.to_string_lossy() }).to_string(),
+                    ),
+                    Err(e) => text_result(&format!("error: {e}")),
+                }
+            } else {
+                let max_tokens = args
+                    .get("max_tokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(1500) as usize;
+                match compile_workspace_handoff(&ws, next_step, max_tokens) {
+                    Ok(art) => text_result(&serde_json::to_string_pretty(&art).unwrap_or_default()),
+                    Err(e) => text_result(&format!("error: {e}")),
+                }
+            }
+        }
+        "pctx_graph_query" => {
+            let seeds: Vec<String> = args
+                .get("seeds")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(ToString::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let depth = args.get("depth").and_then(Value::as_u64).unwrap_or(2) as usize;
+            let max_bytes = args
+                .get("max_bytes")
                 .and_then(Value::as_u64)
-                .unwrap_or(1500) as usize;
-            match compile_workspace_handoff(&ws, next_step, max_tokens) {
-                Ok(art) => text_result(&serde_json::to_string_pretty(&art).unwrap_or_default()),
+                .unwrap_or(2560)
+                .min(3200) as usize;
+            match query_workspace_graph(&ws, &seeds, depth, max_bytes) {
+                Ok(res) => text_result(&serde_json::to_string(&res).unwrap_or_default()),
                 Err(e) => text_result(&format!("error: {e}")),
+            }
+        }
+        "pctx_mem_put" => {
+            let agent_id = args
+                .get("agent_id")
+                .and_then(Value::as_str)
+                .unwrap_or("coordinator");
+            let namespace = args
+                .get("namespace")
+                .and_then(Value::as_str)
+                .unwrap_or("shared");
+            let key = args.get("key").and_then(Value::as_str).unwrap_or("");
+            let value = args.get("value").and_then(Value::as_str).unwrap_or("");
+            let ttl = args.get("ttl_turns").and_then(Value::as_u64);
+            match mem_put(&ws, agent_id, namespace, key, value, ttl) {
+                Ok(seq) => text_result(&json!({ "ok": true, "seq": seq }).to_string()),
+                Err(e) => text_result(&format!("error: {e}")),
+            }
+        }
+        "pctx_mem_sync" => {
+            let ns = args.get("namespace").and_then(Value::as_str);
+            let max_bytes = args
+                .get("max_bytes")
+                .and_then(Value::as_u64)
+                .unwrap_or(2048)
+                .min(3200) as usize;
+            if let Some(q) = args.get("query").and_then(Value::as_str) {
+                match mem_search(&ws, q, ns, 10, max_bytes) {
+                    Ok(entries) => text_result(&json!({ "entries": entries }).to_string()),
+                    Err(e) => text_result(&format!("error: {e}")),
+                }
+            } else {
+                let since_seq = args.get("since_seq").and_then(Value::as_u64).unwrap_or(0);
+                match mem_sync(&ws, since_seq, ns, max_bytes) {
+                    Ok((latest_seq, entries)) => text_result(
+                        &json!({ "latest_seq": latest_seq, "entries": entries }).to_string(),
+                    ),
+                    Err(e) => text_result(&format!("error: {e}")),
+                }
             }
         }
         _ => text_result("unknown tool"),
@@ -299,6 +739,49 @@ pub fn compute_stats_json(ws: &Path) -> String {
         "avg_duration_ms": (avg_duration_ms * 100.0).round() / 100.0
     })
     .to_string()
+}
+
+pub fn format_prepare_compact(pkg: &PreparedPackage) -> String {
+    let compact_index: Vec<Value> = pkg
+        .index
+        .iter()
+        .take(8)
+        .map(|e| {
+            let syms: Vec<&str> = e.symbols.iter().take(5).map(String::as_str).collect();
+            json!({
+                "path": e.path,
+                "bytes": e.bytes,
+                "symbols": syms
+            })
+        })
+        .collect();
+
+    let mut payload = json!({
+        "refined_prompt": pkg.refined_prompt,
+        "placeholders": pkg.placeholders,
+        "facts": pkg.facts,
+        "total_repo_files": pkg.total_repo_files,
+        "total_repo_bytes": pkg.total_repo_bytes,
+        "saved_pct": (pkg.saved_pct * 100.0).round() / 100.0,
+        "prefix_cache_hit_ratio": pkg.prefix_cache_hit_ratio,
+        "index": compact_index
+    });
+
+    let mut out = serde_json::to_string(&payload).unwrap_or_default();
+    if out.len() > 3400 {
+        let minimal_index: Vec<Value> = pkg
+            .index
+            .iter()
+            .take(5)
+            .map(|e| {
+                let syms: Vec<&str> = e.symbols.iter().take(2).map(String::as_str).collect();
+                json!({ "path": e.path, "symbols": syms })
+            })
+            .collect();
+        payload["index"] = Value::Array(minimal_index);
+        out = serde_json::to_string(&payload).unwrap_or_default();
+    }
+    out
 }
 
 fn text_result(s: &str) -> Value {

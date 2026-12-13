@@ -5,18 +5,20 @@ description: Autonomous context & token optimizer unified with /token-economy. R
 
 # pctx + /token-economy — Autonomous Context & Session Optimizer
 
-Whenever `/pctx` (or `/token-economy`) is invoked on any project, execute this pipeline **automatically**:
+Whenever `/pctx` (or `/token-economy`) is invoked on a large/unfamiliar repo or multi-file task (>3 files), execute this lean pipeline:
 
 1. **Detect workspace**: Use the active workspace root (or `.`).
-2. **Prepare immediately (before reading full files)**:
-   - Call MCP `pctx_prepare(prompt, workspace)` (or `pctx --workspace "<workspace>" prepare "<prompt>"`).
-   - Use `refined_prompt`, `facts`, and `index` (`@L<line>`). Never read entire files upfront when a skeleton or line slice suffices.
+2. **Prepare once per task (before reading full files)**:
+   - Call MCP `pctx_prepare(prompt, workspace)` once when starting unfamiliar repo exploration or >3-file tasks (skip for single known files or direct Q&A).
+   - Use `refined_prompt` and `index` (`@L<line>`).
 3. **Expand slices on demand**:
-   - Call `pctx_expand(path, start_line, max_lines, workspace)` for targeted implementation lines.
-4. **Monitor session health ($H(t)$ & $N^*$)**:
-   - Periodically call `pctx_session_tick(workspace, t_used, t_stale, active_files, diagnostics)`.
-   - If `recommendation.action == "prepare_handoff"` or `"reset_now"`, call `pctx_handoff(workspace, next_step)` to compile a deterministic zero-loss State Snapshot (~800–1,500 tokens) before starting a fresh session.
-5. **Restore secrets before answering**:
-   - If `placeholders` is non-empty, call `pctx_restore(text, placeholders, workspace)` before delivering the final answer.
-6. **Report telemetry concisely**:
-   - End with one compact line: `pctx: saved <pct>% | KV-hit <ratio> | H=<health> N*=<n_star>`.
+   - Call `pctx_expand(path, start_line, max_lines, workspace)` or `read_file(StartLine, EndLine)` in parallel.
+4. **Monitor session health only on long sessions**:
+   - Call `pctx_session_tick` / `pctx_handoff` only on `/compact` or after >15 user turns.
+5. **Swarm CodeGraph & Shared Blackboard (`/swarm`)**:
+   - Coordinator calls `pctx_graph_query(workspace, seeds)` once to partition disjoint subgraphs among workers.
+   - Workers call `pctx_mem_sync(workspace, since_seq)` to read shared findings, claim files via `pctx_mem_put(..., namespace="claims")`, and persist findings via `pctx_mem_put` instead of passing raw file contents.
+6. **Restore secrets only if needed**:
+   - Call `pctx_restore` **only** when `placeholders` is non-empty.
+7. **Report telemetry concisely** when `/pctx` was explicitly invoked:
+   - `pctx: saved <pct>% | KV-hit <ratio>`.

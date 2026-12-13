@@ -1,0 +1,335 @@
+use std::fs;
+use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde_json::json;
+
+use pctx::brain::hook::{
+    evaluate_read_guard, is_valid_project_root, run_checkpoint, run_post_edit, run_session_start,
+    run_session_start_hook,
+};
+use pctx::brain::store::{format_recall_compact, BrainStore, RecallKind, RememberInput};
+use pctx::core::ports::{TiktokenTokenizer, Tokenizer};
+use pctx::mcp::{dispatch_tool, tool_schemas, McpProfile};
+
+struct TempWorkspace {
+    path: PathBuf,
+}
+
+impl TempWorkspace {
+    fn new(prefix: &str) -> Self {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("pctx_{prefix}_{nanos}"));
+        fs::create_dir_all(&path).unwrap();
+        Self { path }
+    }
+
+    fn write(&self, rel: &str, content: &str) {
+        let full = self.path.join(rel);
+        if let Some(parent) = full.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(full, content).unwrap();
+    }
+}
+
+impl Drop for TempWorkspace {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+#[test]
+fn incremental_indexing_covers_py_dart_js_rs_and_skips_ignored() {
+    let ws = TempWorkspace::new("langs");
+    ws.write(
+        "app.py",
+        "class AuthService:\n    def verify_session_token(self, token: str) -> bool:\n        return True\n",
+    );
+    ws.write(
+        "lib/main.dart",
+        "class TupiLessonCard {\n  void startPractice() {}\n}\n",
+    );
+    ws.write(
+        "web/client.js",
+        "export function dispatchAgentTask(payload) { return payload; }\n",
+    );
+    ws.write(
+        "src/core.rs",
+        "pub struct BrainEngine;\npub fn compute_bm25_rank() -> f64 { 1.0 }\n",
+    );
+    ws.write(
+        "node_modules/ignored.js",
+        "export function shouldNotBeIndexed() {}\n",
+    );
+    ws.write(
+        ".dart_tool/generated.dart",
+        "class GeneratedIgnored {}\n",
+    );
+
+    let mut store = BrainStore::open(&ws.path).unwrap();
+    let stats1 = store.index_workspace().unwrap();
+    assert_eq!(stats1.total_files, 4);
+    assert_eq!(stats1.reindexed_files, 4);
+    assert!(stats1.symbols_indexed >= 4);
+
+    // Second run should be a no-op
+    let stats2 = store.index_workspace().unwrap();
+    assert_eq!(stats2.reindexed_files, 0);
+
+    // Verify all 4 languages are searchable
+    assert!(!store.recall("verify_session_token", RecallKind::Symbol, 5, true).unwrap().symbols.is_empty());
+    assert!(!store.recall("TupiLessonCard", RecallKind::Symbol, 5, true).unwrap().symbols.is_empty());
+    assert!(!store.recall("dispatchAgentTask", RecallKind::Symbol, 5, true).unwrap().symbols.is_empty());
+    assert!(!store.recall("compute_bm25_rank", RecallKind::Symbol, 5, true).unwrap().symbols.is_empty());
+    assert!(store.recall("shouldNotBeIndexed", RecallKind::Symbol, 5, true).unwrap().symbols.is_empty());
+    assert!(store.recall("GeneratedIgnored", RecallKind::Symbol, 5, true).unwrap().symbols.is_empty());
+
+    // Incremental single-file update
+    ws.write(
+        "app.py",
+        "class AuthService:\n    def refresh_oauth_token(self) -> str:\n        return 'ok'\n",
+    );
+    assert!(store.index_file(&ws.path.join("app.py")).unwrap());
+    assert!(!store.recall("refresh_oauth_token", RecallKind::Symbol, 5, true).unwrap().symbols.is_empty());
+}
+
+#[test]
+fn memory_and_symbol_ranking_stay_strictly_separated() {
+    let ws = TempWorkspace::new("separation");
+    let mut py = String::new();
+    for i in 0..25 {
+        py.push_str(&format!(
+            "def validate_session_token_{i}(tok):\n    return tok\n\n"
+        ));
+    }
+    ws.write("auth.py", &py);
+
+    let mut store = BrainStore::open(&ws.path).unwrap();
+    store.index_workspace().unwrap();
+    store
+        .remember(RememberInput {
+            workspace: ws.path.to_string_lossy().to_string(),
+            session_id: "s1".to_string(),
+            category: "decision".to_string(),
+            title: "Session token rotation".to_string(),
+            summary: "Use short-lived session token with sliding refresh".to_string(),
+            related_files: vec!["auth.py".to_string()],
+        })
+        .unwrap();
+
+    let res = store.recall("session token", RecallKind::Both, 5, true).unwrap();
+    assert_eq!(res.memories.len(), 1);
+    assert_eq!(res.memories[0].title, "Session token rotation");
+    assert_eq!(res.symbols.len(), 5);
+
+    let compact = format_recall_compact(&res);
+    assert!(compact.contains("## Memories"));
+    assert!(compact.contains("## Symbols"));
+}
+
+#[test]
+fn detects_stale_memory_after_related_file_changes() {
+    let ws = TempWorkspace::new("stale");
+    ws.write("src/lib.rs", "pub fn alpha() -> i32 { 1 }\n");
+
+    let mut store = BrainStore::open(&ws.path).unwrap();
+    store
+        .remember(RememberInput {
+            workspace: ws.path.to_string_lossy().to_string(),
+            session_id: "s1".to_string(),
+            category: "architecture".to_string(),
+            title: "Alpha contract".to_string(),
+            summary: "alpha returns 1".to_string(),
+            related_files: vec!["src/lib.rs".to_string()],
+        })
+        .unwrap();
+
+    let fresh = store.recall("Alpha", RecallKind::Memory, 5, true).unwrap();
+    assert_eq!(fresh.memories.len(), 1);
+    assert!(fresh.memories[0].stale_reasons.is_empty());
+
+    // Modify file (and sleep briefly or change size so mtime/size/hash definitely differ)
+    ws.write("src/lib.rs", "pub fn alpha() -> i32 { 42 }\npub fn beta() {}\n");
+
+    let stale = store.recall("Alpha", RecallKind::Memory, 5, true).unwrap();
+    assert_eq!(stale.memories.len(), 1);
+    assert!(!stale.memories[0].stale_reasons.is_empty());
+    assert!(stale.memories[0].stale_reasons[0].contains("src/lib.rs alterado"));
+
+    let filtered = store.recall("Alpha", RecallKind::Memory, 5, false).unwrap();
+    assert!(filtered.memories.is_empty());
+}
+
+#[test]
+fn hook_contracts_read_guard_post_edit_checkpoint_and_session_start() {
+    let ws = TempWorkspace::new("hooks");
+    ws.write(".git/HEAD", "ref: refs/heads/main\n");
+    let big_content = (0..450).map(|i| format!("line_{i}\n")).collect::<String>();
+    ws.write("big.py", &big_content);
+    ws.write("small.py", "def ok():\n    return 1\n");
+
+    // 1. Read guard blocks blind dump > 400 lines (both agy-fast & Antigravity native format)
+    let big_path = ws.path.join("big.py").to_string_lossy().to_string();
+    let deny = evaluate_read_guard(
+        &json!({
+            "tool_name": "read_file",
+            "tool_input": { "Path": big_path }
+        }),
+        400,
+    );
+    assert!(deny.is_some());
+    assert_eq!(deny.unwrap()["decision"], "deny");
+
+    let deny_native = evaluate_read_guard(
+        &json!({
+            "toolCall": { "name": "view_file", "args": { "AbsolutePath": big_path } }
+        }),
+        400,
+    );
+    assert!(deny_native.is_some());
+    assert_eq!(deny_native.unwrap()["decision"], "deny");
+
+    // 2. Read guard allows explicit StartLine/EndLine
+    let allow_ranged = evaluate_read_guard(
+        &json!({
+            "toolCall": { "name": "view_file", "args": { "AbsolutePath": big_path, "StartLine": 1, "EndLine": 100 } }
+        }),
+        400,
+    );
+    assert!(allow_ranged.is_none());
+
+    // 3. Post-edit hook via Antigravity native JSON stdin (replace_file_content / TargetFile)
+    let small_path = ws.path.join("small.py").to_string_lossy().to_string();
+    let updated = run_post_edit(
+        &ws.path,
+        None,
+        Some(&json!({
+            "cwd": ws.path.to_string_lossy(),
+            "toolCall": { "name": "replace_file_content", "args": { "TargetFile": small_path } }
+        })),
+    )
+    .unwrap();
+    assert_eq!(updated, 1);
+
+    // 4. Checkpoint & deduplication
+    let id1 = run_checkpoint(
+        &ws.path,
+        "checkpoint",
+        Some(&json!({
+            "conversationId": "s1",
+            "summary": "Finished auth refactor",
+            "files": ["small.py"]
+        })),
+        3,
+    )
+    .unwrap();
+    let id2 = run_checkpoint(
+        &ws.path,
+        "checkpoint",
+        Some(&json!({
+            "conversationId": "s1",
+            "summary": "Finished auth refactor",
+            "files": ["small.py"]
+        })),
+        3,
+    )
+    .unwrap();
+    assert_eq!(id1, id2);
+
+    // 5. Session start briefing within budget & Antigravity injectSteps JSON
+    let briefing = run_session_start(&ws.path, 400).unwrap();
+    assert!(briefing.contains("[pctx brain | workspace="));
+    assert!(briefing.contains("Finished auth refactor"));
+    assert!(briefing.len() <= 1700);
+
+    let hook_out = run_session_start_hook(&ws.path, 400).unwrap();
+    assert!(hook_out["injectSteps"][0]["systemMessage"]["systemMessage"]
+        .as_str()
+        .unwrap()
+        .contains("[pctx brain | workspace="));
+}
+
+#[test]
+fn mcp_recall_and_remember_require_valid_workspace() {
+    let ws = TempWorkspace::new("mcp_ws");
+    ws.write(".git/HEAD", "ref: refs/heads/main\n");
+    ws.write("src/lib.rs", "pub fn verify_workspace_param() -> bool { true }\n");
+
+    let rules_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("rules");
+    let bogus_default = std::env::temp_dir();
+
+    // Missing workspace -> explicit error
+    let err_recall = dispatch_tool(
+        "pctx_recall",
+        &json!({ "query": "verify_workspace_param" }),
+        &bogus_default,
+        &rules_dir,
+    );
+    let err_recall_txt = err_recall["content"][0]["text"].as_str().unwrap();
+    assert!(err_recall_txt.starts_with("error: 'workspace' is required"));
+
+    let err_rem = dispatch_tool(
+        "pctx_remember",
+        &json!({ "category": "decision", "title": "t", "summary": "s" }),
+        &bogus_default,
+        &rules_dir,
+    );
+    let err_rem_txt = err_rem["content"][0]["text"].as_str().unwrap();
+    assert!(err_rem_txt.starts_with("error: 'workspace' is required"));
+
+    // Explicit valid workspace -> succeeds
+    let ws_str = ws.path.to_string_lossy().to_string();
+    let ok_rem = dispatch_tool(
+        "pctx_remember",
+        &json!({
+            "workspace": ws_str,
+            "category": "decision",
+            "title": "Workspace required",
+            "summary": "MCP tools always require explicit workspace",
+            "related_files": ["src/lib.rs"]
+        }),
+        &bogus_default,
+        &rules_dir,
+    );
+    assert!(ok_rem["content"][0]["text"].as_str().unwrap().contains("\"ok\":true"));
+
+    let ok_rec = dispatch_tool(
+        "pctx_recall",
+        &json!({
+            "workspace": ws_str,
+            "query": "verify_workspace_param",
+            "kind": "both"
+        }),
+        &bogus_default,
+        &rules_dir,
+    );
+    let rec_txt = ok_rec["content"][0]["text"].as_str().unwrap();
+    assert!(rec_txt.contains("verify_workspace_param"));
+}
+
+#[test]
+fn non_project_directory_is_skipped_without_creating_pctx_dir() {
+    let non_ws = TempWorkspace::new("nonproject");
+    non_ws.write("random_note.txt", "hello");
+    assert!(!is_valid_project_root(&non_ws.path));
+
+    let out = run_session_start_hook(&non_ws.path, 400).unwrap();
+    assert_eq!(out, json!({}));
+    assert!(!non_ws.path.join(".pctx").exists());
+}
+
+#[test]
+fn minimal_mcp_schema_is_under_1500_tokens() {
+    let schemas = tool_schemas(McpProfile::Minimal);
+    let raw = serde_json::to_string(&schemas).unwrap();
+    let tok = TiktokenTokenizer::try_new().unwrap();
+    let tokens = tok.count_tokens(&raw);
+    assert!(
+        tokens < 1500,
+        "minimal MCP schema too large: {tokens} tokens"
+    );
+}
