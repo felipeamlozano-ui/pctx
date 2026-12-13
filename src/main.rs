@@ -16,7 +16,7 @@ use pctx::core::math::TurnTelemetry;
 use pctx::mcp::{run_stdio_server_with_profile, McpProfile};
 use pctx::types::Ctx;
 use pctx::vault::ops::{append_checkpoint_atomic, brief_for_role, recall_vault};
-use pctx::vault::resolve_vault_dir;
+use pctx::vault::{resolve_project, resolve_vault_dir};
 use pctx::vault::sync::sync_vault;
 use pctx::web::serve_panel;
 
@@ -86,6 +86,8 @@ enum Command {
     Brief {
         #[arg(long)]
         role: String,
+        #[arg(long)]
+        project: Option<String>,
         #[arg(long, default_value_t = 350)]
         budget: usize,
         #[arg(long)]
@@ -94,6 +96,8 @@ enum Command {
     Checkpoint {
         #[arg(long)]
         role: String,
+        #[arg(long)]
+        project: Option<String>,
         #[arg(long)]
         summary: Option<String>,
         #[arg(long)]
@@ -105,6 +109,8 @@ enum Command {
         query: String,
         #[arg(long)]
         role: Option<String>,
+        #[arg(long)]
+        project: Option<String>,
         #[arg(long, default_value_t = 5)]
         limit: usize,
         #[arg(long)]
@@ -237,30 +243,35 @@ fn main() {
         }
         Command::Brief {
             role,
+            project,
             budget,
             vault,
         } => {
             let vdir = resolve_vault_dir(vault.as_deref());
+            let proj = resolve_project(&vdir, &cli.workspace, project.as_deref());
             let store = BrainStore::open_readonly(&cli.workspace).expect("open brain.db");
-            let out = brief_for_role(store.conn(), &role, budget).unwrap_or_else(|_| {
+            let out = brief_for_role(store.conn(), &proj, &role, budget).unwrap_or_else(|_| {
                 let mut rw = BrainStore::open(&cli.workspace).expect("open brain.db");
                 let _ = sync_vault(rw.conn_mut(), &vdir);
-                brief_for_role(rw.conn(), &role, budget).expect("brief failed")
+                brief_for_role(rw.conn(), &proj, &role, budget).expect("brief failed")
             });
             println!("{out}");
         }
         Command::Checkpoint {
             role,
+            project,
             summary,
             next_step,
             vault,
         } => {
             let vdir = resolve_vault_dir(vault.as_deref());
+            let proj = resolve_project(&vdir, &cli.workspace, project.as_deref());
             let sum = summary.unwrap_or_else(|| "Checkpoint registrado via CLI".to_string());
             let mut store = BrainStore::open(&cli.workspace).expect("open brain.db");
             let path = append_checkpoint_atomic(
                 store.conn_mut(),
                 &vdir,
+                &proj,
                 &role,
                 &sum,
                 next_step.as_deref(),
@@ -271,11 +282,14 @@ fn main() {
         Command::Recall {
             query,
             role,
+            project,
             limit,
-            vault: _,
+            vault,
         } => {
+            let vdir = resolve_vault_dir(vault.as_deref());
+            let proj = resolve_project(&vdir, &cli.workspace, project.as_deref());
             let store = BrainStore::open_readonly(&cli.workspace).expect("open brain.db");
-            let vhits = recall_vault(store.conn(), &query, role.as_deref(), limit)
+            let vhits = recall_vault(store.conn(), &query, &proj, role.as_deref(), limit)
                 .expect("vault recall failed");
             for h in &vhits {
                 println!("[{}] {} — {}", h.scope, h.doc_path, h.summary);

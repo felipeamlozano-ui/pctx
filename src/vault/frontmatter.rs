@@ -6,6 +6,7 @@ pub struct VaultFrontmatter {
     pub doc_type: String,
     pub id: Option<String>,
     pub scope: String,
+    pub project: Option<String>,
     pub role: Option<String>,
     pub name: Option<String>,
     pub description: Option<String>,
@@ -88,19 +89,34 @@ fn split_frontmatter(s: &str) -> (Option<&str>, &str, usize) {
 
 fn infer_frontmatter(fallback_id: &str, rel_path: &str) -> VaultFrontmatter {
     let norm = rel_path.replace('\\', "/");
-    let (doc_type, scope, role) = if let Some(rest) = norm.strip_prefix("01_roles/") {
+    let (doc_type, scope, project, role) = if let Some(rest) = norm.strip_prefix("01_projects/") {
+        let mut parts = rest.split('/');
+        let proj = parts.next().unwrap_or("_default").to_string();
+        if parts.next() == Some("roles") {
+            let r = parts.next().unwrap_or("unknown").to_string();
+            (
+                "note".to_string(),
+                format!("project:{proj}:role:{r}"),
+                Some(proj),
+                Some(r),
+            )
+        } else {
+            ("project".to_string(), format!("project:{proj}"), Some(proj), None)
+        }
+    } else if let Some(rest) = norm.strip_prefix("01_roles/") {
         let r = rest.split('/').next().unwrap_or("unknown").to_string();
-        ("note".to_string(), format!("role:{r}"), Some(r))
+        ("note".to_string(), format!("role:{r}"), None, Some(r))
     } else if norm.starts_with("02_skills/") {
-        ("skill".to_string(), "skill".to_string(), None)
+        ("skill".to_string(), "skill".to_string(), None, None)
     } else {
-        ("core".to_string(), "core".to_string(), None)
+        ("global".to_string(), "global".to_string(), None, None)
     };
 
     VaultFrontmatter {
         doc_type,
         id: Some(fallback_id.to_string()),
         scope,
+        project,
         role,
         name: None,
         description: None,

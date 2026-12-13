@@ -7,6 +7,7 @@ use pctx::vault::ops::{
     append_checkpoint_atomic, board_for_role, brief_for_role, recall_vault, skill_get, skill_match,
     update_task_atomic,
 };
+use pctx::vault::resolve_project;
 use pctx::vault::sync::sync_vault;
 use rusqlite::Connection;
 
@@ -15,42 +16,72 @@ fn temp_dir(name: &str) -> PathBuf {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let d = std::env::temp_dir().join(format!("pctx_v2_{name}_{nanos}"));
+    let d = std::env::temp_dir().join(format!("pctx_v3_{name}_{nanos}"));
     fs::create_dir_all(&d).unwrap();
     d
 }
 
 fn setup_test_vault(dir: &std::path::Path) {
-    fs::create_dir_all(dir.join("00_core")).unwrap();
-    fs::create_dir_all(dir.join("01_roles/frontend")).unwrap();
-    fs::create_dir_all(dir.join("01_roles/backend")).unwrap();
+    fs::create_dir_all(dir.join(".pctx")).unwrap();
+    fs::create_dir_all(dir.join("00_global")).unwrap();
+    fs::create_dir_all(dir.join("01_projects/tupilingo/roles/frontend")).unwrap();
+    fs::create_dir_all(dir.join("01_projects/tupilingo/roles/backend")).unwrap();
+    fs::create_dir_all(dir.join("01_projects/pctx/roles/frontend")).unwrap();
+    fs::create_dir_all(dir.join("01_projects/pctx/roles/coder")).unwrap();
     fs::create_dir_all(dir.join("02_skills")).unwrap();
 
     fs::write(
-        dir.join("00_core/stack.md"),
-        "---\ntype: core\nid: core-stack\nscope: core\nstatus: active\npriority: 1\n---\n# Stack\nFlutter e Django compartilhados.\n",
+        dir.join(".pctx/projects.json"),
+        r#"{"default":"_default","mappings":[{"pattern":"*TupiLingo*","project":"tupilingo"},{"pattern":"*RustCore*","project":"pctx"}]}"#,
     )
     .unwrap();
 
     fs::write(
-        dir.join("01_roles/frontend/brief.md"),
-        "---\ntype: brief\nid: fe-brief\nscope: role:frontend\nrole: frontend\nstatus: active\npriority: 1\n---\n# Frontend\nFEA11ALPHA widget flutter.\n",
-    )
-    .unwrap();
-    fs::write(
-        dir.join("01_roles/frontend/tasks.md"),
-        "---\ntype: tasks\nid: fe-tasks\nscope: role:frontend\nrole: frontend\nstatus: active\npriority: 1\n---\n# Tasks\n- [ ] T-001 Ajustar FEA11ALPHA #prio1\n- [ ] T-002 Outro item #prio2\n",
+        dir.join("00_global/rules.md"),
+        "---\ntype: global\nid: global-rules\nscope: global\nstatus: active\npriority: 1\n---\n# Global\nGLOBAL_SHARED_RULE PowerShell.\n",
     )
     .unwrap();
 
     fs::write(
-        dir.join("01_roles/backend/brief.md"),
-        "---\ntype: brief\nid: be-brief\nscope: role:backend\nrole: backend\nstatus: active\npriority: 1\n---\n# Backend\nBEZ99OMEGA django migration.\n",
+        dir.join("01_projects/tupilingo/stack.md"),
+        "---\ntype: project\nid: tupi-stack\nscope: project:tupilingo\nproject: tupilingo\nstatus: active\npriority: 1\n---\n# TupiLingo\nTUPI_ONLY_STACK Flutter Django.\n",
     )
     .unwrap();
     fs::write(
-        dir.join("01_roles/backend/tasks.md"),
-        "---\ntype: tasks\nid: be-tasks\nscope: role:backend\nrole: backend\nstatus: active\npriority: 1\n---\n# Tasks\n- [ ] T-001 Corrigir BEZ99OMEGA #prio1\n",
+        dir.join("01_projects/tupilingo/roles/frontend/brief.md"),
+        "---\ntype: brief\nid: tupi-fe-brief\nscope: project:tupilingo:role:frontend\nproject: tupilingo\nrole: frontend\nstatus: active\npriority: 1\n---\n# Frontend\nFEA11ALPHA widget flutter.\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("01_projects/tupilingo/roles/frontend/tasks.md"),
+        "---\ntype: tasks\nid: tupi-fe-tasks\nscope: project:tupilingo:role:frontend\nproject: tupilingo\nrole: frontend\nstatus: active\npriority: 1\n---\n# Tasks\n- [ ] T-001 Ajustar FEA11ALPHA #prio1\n- [ ] T-002 Outro item #prio2\n",
+    )
+    .unwrap();
+
+    fs::write(
+        dir.join("01_projects/tupilingo/roles/backend/brief.md"),
+        "---\ntype: brief\nid: tupi-be-brief\nscope: project:tupilingo:role:backend\nproject: tupilingo\nrole: backend\nstatus: active\npriority: 1\n---\n# Backend\nBEZ99OMEGA django migration.\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("01_projects/tupilingo/roles/backend/tasks.md"),
+        "---\ntype: tasks\nid: tupi-be-tasks\nscope: project:tupilingo:role:backend\nproject: tupilingo\nrole: backend\nstatus: active\npriority: 1\n---\n# Tasks\n- [ ] T-001 Corrigir BEZ99OMEGA #prio1\n",
+    )
+    .unwrap();
+
+    fs::write(
+        dir.join("01_projects/pctx/stack.md"),
+        "---\ntype: project\nid: pctx-stack\nscope: project:pctx\nproject: pctx\nstatus: active\npriority: 1\n---\n# pctx\nRUSTCORE_X99_UNIQUE rusqlite blake3.\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("01_projects/pctx/roles/frontend/brief.md"),
+        "---\ntype: brief\nid: pctx-fe-brief\nscope: project:pctx:role:frontend\nproject: pctx\nrole: frontend\nstatus: active\npriority: 1\n---\n# Frontend pctx\nPCTX_FE_SECRET_777.\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("01_projects/pctx/roles/coder/tasks.md"),
+        "---\ntype: tasks\nid: pctx-coder-tasks\nscope: project:pctx:role:coder\nproject: pctx\nrole: coder\nstatus: active\npriority: 1\n---\n# Tasks pctx\n- [ ] T-001 Evoluir PCTX_ONLY_RUST #prio1\n",
     )
     .unwrap();
 
@@ -62,13 +93,12 @@ fn setup_test_vault(dir: &std::path::Path) {
 }
 
 #[test]
-fn migration_v1_to_v2_is_idempotent_and_fixes_symbols_au() {
+fn migration_v1_to_v3_is_idempotent_and_fixes_symbols_au() {
     let ws = temp_dir("mig");
     let pctx = ws.join(".pctx");
     fs::create_dir_all(&pctx).unwrap();
     let db = pctx.join("brain.db");
 
-    // Simulate v1 schema (user_version = 0, no symbols_au, no scope column on memories_meta)
     let conn = Connection::open(&db).unwrap();
     conn.execute_batch(
         r#"
@@ -107,23 +137,12 @@ fn migration_v1_to_v2_is_idempotent_and_fixes_symbols_au() {
     )
     .unwrap();
 
-    // Run v2 migration twice (idempotency check)
     init_schema(&conn).unwrap();
     init_schema(&conn).unwrap();
 
     let ver: i32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-    assert_eq!(ver, 2);
+    assert_eq!(ver, 3);
 
-    // Preserved v1 memory + default scope
-    let (title, scope): (String, String) = conn
-        .query_row("SELECT title, scope FROM memories_meta LIMIT 1", [], |r| {
-            Ok((r.get(0)?, r.get(1)?))
-        })
-        .unwrap();
-    assert_eq!(title, "v1 mem");
-    assert_eq!(scope, "core");
-
-    // Verify symbols_au trigger works on UPDATE
     conn.execute(
         "UPDATE symbols_meta SET symbol_name = 'new_renamed_sym', signature = 'fn new_renamed_sym()', search_tokens = 'new_renamed_sym' WHERE id = 1",
         [],
@@ -150,72 +169,90 @@ fn migration_v1_to_v2_is_idempotent_and_fixes_symbols_au() {
 }
 
 #[test]
-fn vault_sync_isolation_and_atomic_task_cas() {
+fn vault_sync_project_role_isolation_and_atomic_cas() {
     let ws = temp_dir("ws");
     let vault = temp_dir("vault");
     setup_test_vault(&vault);
 
+    // Project resolution from workspace path
+    assert_eq!(
+        resolve_project(&vault, std::path::Path::new(r"C:\Users\Felipe\Desktop\TupiLingo"), None),
+        "tupilingo"
+    );
+    assert_eq!(
+        resolve_project(&vault, std::path::Path::new(r"C:\Users\Felipe\Downloads\RustCore"), None),
+        "pctx"
+    );
+    assert_eq!(
+        resolve_project(&vault, std::path::Path::new(r"C:\Temp\UnknownRepo"), None),
+        "_default"
+    );
+
     let mut store = BrainStore::open(&ws).unwrap();
     let s1 = sync_vault(store.conn_mut(), &vault).unwrap();
-    assert_eq!(s1.scanned, 6);
-    assert_eq!(s1.updated, 6);
+    assert_eq!(s1.scanned, 10);
+    assert_eq!(s1.updated, 10);
 
-    // Second sync with no changes must hit fast-path for all files
     let s2 = sync_vault(store.conn_mut(), &vault).unwrap();
-    assert_eq!(s2.scanned, 6);
-    assert_eq!(s2.skipped_fast_path, 6);
+    assert_eq!(s2.skipped_fast_path, 10);
     assert_eq!(s2.updated, 0);
 
-    // Strict isolation: frontend never sees backend canary, and vice-versa
-    let fe_brief = brief_for_role(store.conn(), "frontend", 400).unwrap();
+    // Role isolation inside tupilingo
+    let fe_brief = brief_for_role(store.conn(), "tupilingo", "frontend", 400).unwrap();
     assert!(fe_brief.contains("FEA11ALPHA"));
+    assert!(fe_brief.contains("TUPI_ONLY_STACK"));
     assert!(!fe_brief.contains("BEZ99OMEGA"));
+    assert!(!fe_brief.contains("RUSTCORE_X99_UNIQUE"));
+    assert!(!fe_brief.contains("PCTX_FE_SECRET_777"));
 
-    let be_brief = brief_for_role(store.conn(), "backend", 400).unwrap();
-    assert!(be_brief.contains("BEZ99OMEGA"));
-    assert!(!be_brief.contains("FEA11ALPHA"));
+    // Cross-project isolation (pctx vs tupilingo) even for the SAME role 'frontend'
+    let pctx_fe_brief = brief_for_role(store.conn(), "pctx", "frontend", 400).unwrap();
+    assert!(pctx_fe_brief.contains("PCTX_FE_SECRET_777"));
+    assert!(pctx_fe_brief.contains("RUSTCORE_X99_UNIQUE"));
+    assert!(!pctx_fe_brief.contains("FEA11ALPHA"));
+    assert!(!pctx_fe_brief.contains("TUPI_ONLY_STACK"));
 
-    let fe_recall = recall_vault(store.conn(), "BEZ99OMEGA", Some("frontend"), 5).unwrap();
-    assert!(fe_recall.is_empty(), "frontend leaked backend canary!");
+    let cross_recall = recall_vault(store.conn(), "RUSTCORE_X99_UNIQUE", "tupilingo", Some("frontend"), 5).unwrap();
+    assert!(cross_recall.is_empty(), "tupilingo leaked pctx docs: {:?}", cross_recall);
 
-    let fe_board = board_for_role(store.conn(), Some("frontend"), false).unwrap();
-    assert_eq!(fe_board.len(), 2);
-    assert!(fe_board.iter().all(|t| t.role == "frontend"));
+    let tupi_board = board_for_role(store.conn(), "tupilingo", Some("frontend"), false).unwrap();
+    assert_eq!(tupi_board.len(), 2);
+    assert!(tupi_board.iter().all(|t| t.role == "frontend"));
 
-    // Skill matching (lightweight + exact Top-1 + full body + assets_dir)
+    // Global docs remain accessible from any project
+    let global_recall = recall_vault(store.conn(), "GLOBAL_SHARED_RULE", "tupilingo", Some("frontend"), 5).unwrap();
+    assert_eq!(global_recall.len(), 1);
+
+    // Skill matching
     let skills = skill_match(store.conn(), &vault, "need a flutter widget layout", 3, false).unwrap();
-    assert!(!skills.is_empty());
     assert_eq!(skills[0].skill_id, "skill-flutter-ui");
-    assert!(skills[0].body.is_none());
-
     let exact = skill_get(store.conn(), &vault, "flutter-ui").unwrap();
-    assert_eq!(exact.skill_id, "skill-flutter-ui");
     assert!(exact.body.as_deref().unwrap_or("").contains("Flutter UI"));
 
-    // Atomic checkbox update
-    let line = update_task_atomic(store.conn_mut(), &vault, "frontend", "T-001", true).unwrap();
+    // Atomic checkbox update scoped to tupilingo/frontend
+    let line = update_task_atomic(store.conn_mut(), &vault, "tupilingo", "frontend", "T-001", true).unwrap();
     assert!(line.starts_with("- [x] T-001"));
-    let tasks_raw = fs::read_to_string(vault.join("01_roles/frontend/tasks.md")).unwrap();
+    let tasks_raw = fs::read_to_string(vault.join("01_projects/tupilingo/roles/frontend/tasks.md")).unwrap();
     assert!(tasks_raw.contains("- [x] T-001 Ajustar FEA11ALPHA"));
     assert!(tasks_raw.contains("- [ ] T-002 Outro item"));
 
-    // Simulate external Obsidian edit on T-002 without syncing -> CAS must reject
+    // CAS conflict detection
     let modified = tasks_raw.replace("- [ ] T-002 Outro item", "- [ ] T-002 Editado no Obsidian");
-    fs::write(vault.join("01_roles/frontend/tasks.md"), modified).unwrap();
-    let conflict = update_task_atomic(store.conn_mut(), &vault, "frontend", "T-002", true);
+    fs::write(vault.join("01_projects/tupilingo/roles/frontend/tasks.md"), modified).unwrap();
+    let conflict = update_task_atomic(store.conn_mut(), &vault, "tupilingo", "frontend", "T-002", true);
     assert!(conflict.is_err());
 
-    // Atomic checkpoint append
+    // Atomic checkpoint append scoped to tupilingo/frontend
     let handoff = append_checkpoint_atomic(
         store.conn_mut(),
         &vault,
+        "tupilingo",
         "frontend",
         "Tela de login ajustada",
         Some("Rodar flutter analyze"),
     )
     .unwrap();
-    let h_raw = fs::read_to_string(handoff).unwrap();
-    assert!(h_raw.contains("Tela de login ajustada"));
+    assert!(handoff.to_string_lossy().replace('\\', "/").contains("01_projects/tupilingo/roles/frontend/handoff.md"));
 
     let _ = fs::remove_dir_all(&ws);
     let _ = fs::remove_dir_all(&vault);

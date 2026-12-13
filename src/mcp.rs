@@ -20,7 +20,7 @@ use crate::vault::ops::{
     append_checkpoint_atomic, board_for_role, recall_vault, skill_get, skill_match,
     update_task_atomic,
 };
-use crate::vault::resolve_vault_dir;
+use crate::vault::{resolve_project, resolve_vault_dir};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum McpProfile {
@@ -110,7 +110,8 @@ pub fn tool_schemas(profile: McpProfile) -> Value {
                         "description": "Absolute path to the current project workspace root"
                     },
                     "kind": { "type": "string", "enum": ["memory", "symbol", "both", "vault"] },
-                    "role": { "type": "string", "description": "Optional role scope filter (core + role:<cargo>)" },
+                    "project": { "type": "string", "description": "Optional project slug override (auto-resolved from workspace)" },
+                    "role": { "type": "string", "description": "Optional role scope filter (global + project:<slug> + role:<cargo>)" },
                     "limit": { "type": "integer" },
                     "include_stale": { "type": "boolean" }
                 },
@@ -374,6 +375,8 @@ pub fn dispatch_tool(name: &str, args: &Value, default_ws: &Path, rules_dir: &Pa
             let query = args.get("query").and_then(Value::as_str).unwrap_or("");
             let kind_str = args.get("kind").and_then(Value::as_str).unwrap_or("both");
             let role = args.get("role").and_then(Value::as_str);
+            let vdir = resolve_vault_dir(None);
+            let project = resolve_project(&vdir, &ws, args.get("project").and_then(Value::as_str));
             let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(5) as usize;
             let include_stale = args
                 .get("include_stale")
@@ -381,7 +384,7 @@ pub fn dispatch_tool(name: &str, args: &Value, default_ws: &Path, rules_dir: &Pa
                 .unwrap_or(true);
             if kind_str.eq_ignore_ascii_case("vault") {
                 match BrainStore::open_readonly(&ws)
-                    .and_then(|s| recall_vault(s.conn(), query, role, limit))
+                    .and_then(|s| recall_vault(s.conn(), query, &project, role, limit))
                 {
                     Ok(hits) => text_result(&serde_json::to_string_pretty(&hits).unwrap_or_default()),
                     Err(e) => text_result(&format!("error: {e}")),
@@ -393,7 +396,8 @@ pub fn dispatch_tool(name: &str, args: &Value, default_ws: &Path, rules_dir: &Pa
                         let _ = s.index_workspace()?;
                     }
                     let res = s.recall(query, kind, limit, include_stale)?;
-                    let vhits = recall_vault(s.conn(), query, role, limit).unwrap_or_default();
+                    let vhits =
+                        recall_vault(s.conn(), query, &project, role, limit).unwrap_or_default();
                     Ok((res, vhits))
                 }) {
                     Ok((res, vhits)) => {
@@ -444,12 +448,14 @@ pub fn dispatch_tool(name: &str, args: &Value, default_ws: &Path, rules_dir: &Pa
                 Err(msg) => return text_result(&msg),
             };
             let role = args.get("role").and_then(Value::as_str);
+            let vdir = resolve_vault_dir(None);
+            let project = resolve_project(&vdir, &ws, args.get("project").and_then(Value::as_str));
             let include_done = args
                 .get("include_done")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
             match BrainStore::open_readonly(&ws)
-                .and_then(|s| board_for_role(s.conn(), role, include_done))
+                .and_then(|s| board_for_role(s.conn(), &project, role, include_done))
             {
                 Ok(tasks) => text_result(&serde_json::to_string_pretty(&tasks).unwrap_or_default()),
                 Err(e) => text_result(&format!("error: {e}")),
@@ -464,9 +470,10 @@ pub fn dispatch_tool(name: &str, args: &Value, default_ws: &Path, rules_dir: &Pa
             let task_id = args.get("task_id").and_then(Value::as_str).unwrap_or("");
             let done = args.get("done").and_then(Value::as_bool).unwrap_or(true);
             let vdir = resolve_vault_dir(None);
-            match BrainStore::open(&ws)
-                .and_then(|mut s| update_task_atomic(s.conn_mut(), &vdir, role, task_id, done))
-            {
+            let project = resolve_project(&vdir, &ws, args.get("project").and_then(Value::as_str));
+            match BrainStore::open(&ws).and_then(|mut s| {
+                update_task_atomic(s.conn_mut(), &vdir, &project, role, task_id, done)
+            }) {
                 Ok(line) => text_result(&json!({ "ok": true, "line": line }).to_string()),
                 Err(e) => text_result(&format!("error: {e}")),
             }
@@ -609,8 +616,17 @@ pub fn dispatch_tool(name: &str, args: &Value, default_ws: &Path, rules_dir: &Pa
                     .and_then(Value::as_str)
                     .unwrap_or(next_step);
                 let vdir = resolve_vault_dir(None);
+                let project =
+                    resolve_project(&vdir, &ws, args.get("project").and_then(Value::as_str));
                 match BrainStore::open(&ws).and_then(|mut s| {
-                    append_checkpoint_atomic(s.conn_mut(), &vdir, role, summary, Some(next_step))
+                    append_checkpoint_atomic(
+                        s.conn_mut(),
+                        &vdir,
+                        &project,
+                        role,
+                        summary,
+                        Some(next_step),
+                    )
                 }) {
                     Ok(path) => text_result(
                         &json!({ "ok": true, "handoff_path": path.to_string_lossy() }).to_string(),

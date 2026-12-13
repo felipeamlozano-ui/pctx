@@ -2,7 +2,7 @@ use rusqlite::Connection;
 
 use crate::types::{PctxError, Result};
 
-pub const SCHEMA_VERSION: i32 = 2;
+pub const SCHEMA_VERSION: i32 = 3;
 
 pub fn apply_readonly_pragmas(conn: &Connection) -> Result<()> {
     conn.execute_batch(
@@ -172,6 +172,7 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
             doc_path TEXT NOT NULL REFERENCES vault_docs(path) ON DELETE CASCADE,
             line_num INTEGER NOT NULL,
             task_id TEXT,
+            project TEXT NOT NULL DEFAULT '_default',
             role TEXT NOT NULL,
             status TEXT NOT NULL,
             priority INTEGER NOT NULL DEFAULT 3,
@@ -220,6 +221,26 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
         )
         .map_err(|e| PctxError::Config(format!("memories_meta scope migration failed: {e}")))?;
     }
+
+    let has_proj: bool = conn
+        .prepare("PRAGMA table_info(vault_tasks)")
+        .and_then(|mut st| {
+            let rows = st.query_map([], |r| r.get::<_, String>(1))?;
+            Ok(rows.flatten().any(|c| c == "project"))
+        })
+        .unwrap_or(false);
+
+    if !has_proj {
+        conn.execute_batch(
+            "BEGIN IMMEDIATE; ALTER TABLE vault_tasks ADD COLUMN project TEXT NOT NULL DEFAULT '_default'; COMMIT;",
+        )
+        .map_err(|e| PctxError::Config(format!("vault_tasks project migration failed: {e}")))?;
+    }
+
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_vault_tasks_proj_role_status ON vault_tasks(project, role, status, priority, line_num);",
+    )
+    .map_err(|e| PctxError::Config(format!("vault_tasks project index failed: {e}")))?;
 
     conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))
         .map_err(|e| PctxError::Config(format!("set user_version failed: {e}")))?;

@@ -86,11 +86,20 @@ pub fn sync_vault(conn: &mut Connection, vault_dir: &Path) -> Result<VaultSyncSt
             .unwrap_or("doc");
         let parsed = parse_markdown_doc(&raw, fallback_id, &rel_path);
         let role = parsed.frontmatter.role.clone().or_else(|| {
-            parsed
-                .frontmatter
-                .scope
-                .strip_prefix("role:")
-                .map(ToString::to_string)
+            let sc = parsed.frontmatter.scope.as_str();
+            if let Some(idx) = sc.find(":role:") {
+                Some(sc[idx + 6..].to_string())
+            } else {
+                sc.strip_prefix("role:").map(ToString::to_string)
+            }
+        });
+        let project = parsed.frontmatter.project.clone().unwrap_or_else(|| {
+            let sc = parsed.frontmatter.scope.as_str();
+            if let Some(rest) = sc.strip_prefix("project:") {
+                rest.split(':').next().unwrap_or("_default").to_string()
+            } else {
+                "_default".to_string()
+            }
         });
         let tasks = parse_tasks(&raw, &parsed.body, parsed.body_start_line);
 
@@ -100,6 +109,7 @@ pub fn sync_vault(conn: &mut Connection, vault_dir: &Path) -> Result<VaultSyncSt
             size,
             hash,
             parsed,
+            project,
             role,
             tasks,
         ));
@@ -131,7 +141,7 @@ pub fn sync_vault(conn: &mut Connection, vault_dir: &Path) -> Result<VaultSyncSt
             )?;
         }
 
-        for (path, mtime, size, hash, parsed, role, tasks) in pending_updates {
+        for (path, mtime, size, hash, parsed, project, role, tasks) in pending_updates {
             let fm = &parsed.frontmatter;
             let doc_id = fm
                 .id
@@ -177,12 +187,13 @@ pub fn sync_vault(conn: &mut Connection, vault_dir: &Path) -> Result<VaultSyncSt
             for t in tasks {
                 tx.execute(
                     "INSERT INTO vault_tasks
-                     (doc_path, line_num, task_id, role, status, priority, text, line_hash)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                     (doc_path, line_num, task_id, project, role, status, priority, text, line_hash)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                     params![
                         path,
                         t.line_num as i64,
                         t.task_id,
+                        project,
                         task_role,
                         t.status,
                         t.priority,

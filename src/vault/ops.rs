@@ -57,14 +57,35 @@ pub fn validate_role(role: &str) -> Result<String> {
     Ok(clean)
 }
 
-pub fn brief_for_role(conn: &Connection, role: &str, budget_tokens: usize) -> Result<String> {
+pub fn validate_project(project: &str) -> Result<String> {
+    let clean = project.trim().to_ascii_lowercase();
+    if clean.is_empty()
+        || !clean
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err(PctxError::Config(format!("invalid project name: {project}")));
+    }
+    Ok(clean)
+}
+
+pub fn brief_for_role(
+    conn: &Connection,
+    project: &str,
+    role: &str,
+    budget_tokens: usize,
+) -> Result<String> {
+    let project = validate_project(project)?;
     let role = validate_role(role)?;
-    let role_scope = format!("role:{role}");
+    let proj_scope = format!("project:{project}");
+    let role_scope = format!("project:{project}:role:{role}");
     let budget = budget_tokens.max(120);
     let tokenizer = ApproxTokenizer;
 
     let mut lines = Vec::new();
-    lines.push(format!("[pctx brief | role={role} | scope=core,{role_scope}]"));
+    lines.push(format!(
+        "[pctx brief | project={project} | role={role} | scope=global,{proj_scope},{role_scope}]"
+    ));
 
     // 1. Role identity (brief.md)
     if let Ok(summary) = conn.query_row(
@@ -79,7 +100,7 @@ pub fn brief_for_role(conn: &Connection, role: &str, budget_tokens: usize) -> Re
         }
     }
 
-    // 2. Latest handoff summary (isolated to role_scope)
+    // 2. Latest handoff summary (isolated to project + role)
     if let Ok((summary, updated)) = conn.query_row(
         "SELECT summary, COALESCE(updated_at, '') FROM vault_docs
          WHERE scope = ?1 AND doc_type = 'handoff'
@@ -96,18 +117,18 @@ pub fn brief_for_role(conn: &Connection, role: &str, budget_tokens: usize) -> Re
         }
     }
 
-    // 3. Open tasks (isolated to role)
+    // 3. Open tasks (isolated to project + role)
     let mut stmt = conn
         .prepare(
             "SELECT COALESCE(task_id, 'L' || line_num), priority, text
              FROM vault_tasks
-             WHERE role = ?1 AND status = 'open'
+             WHERE project = ?1 AND role = ?2 AND status = 'open'
              ORDER BY priority ASC, line_num ASC
              LIMIT 7",
         )
         .map_err(|e| PctxError::Config(format!("prepare brief tasks: {e}")))?;
     let task_rows = stmt
-        .query_map(params![role], |r| {
+        .query_map(params![project, role], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, i64>(1)?,
@@ -125,25 +146,27 @@ pub fn brief_for_role(conn: &Connection, role: &str, budget_tokens: usize) -> Re
         lines.extend(open_tasks);
     }
 
-    // 4. Core rules / stack digest
+    // 4. Project stack/decisions + Global rules digest
     let mut core_stmt = conn
         .prepare(
             "SELECT doc_id, summary FROM vault_docs
-             WHERE scope = 'core' AND doc_type = 'core'
-             ORDER BY COALESCE(priority, 3) ASC, path ASC
-             LIMIT 3",
+             WHERE scope IN ('global', ?1) AND doc_type IN ('global', 'project', 'core')
+             ORDER BY CASE WHEN scope = ?1 THEN 0 ELSE 1 END, COALESCE(priority, 3) ASC, path ASC
+             LIMIT 4",
         )
-        .map_err(|e| PctxError::Config(format!("prepare core docs: {e}")))?;
+        .map_err(|e| PctxError::Config(format!("prepare core/project docs: {e}")))?;
     let core_rows = core_stmt
-        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
-        .map_err(|e| PctxError::Config(format!("query core docs: {e}")))?;
+        .query_map(params![proj_scope], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })
+        .map_err(|e| PctxError::Config(format!("query core/project docs: {e}")))?;
     let core_lines: Vec<String> = core_rows
         .flatten()
         .filter(|(_, s)| !s.trim().is_empty())
         .map(|(id, s)| format!("- [{id}] {}", single_line(&s, 110)))
         .collect();
     if !core_lines.is_empty() {
-        lines.push("Core:".to_string());
+        lines.push("Contexto:".to_string());
         lines.extend(core_lines);
     }
 
@@ -166,6 +189,7 @@ pub fn brief_for_role(conn: &Connection, role: &str, budget_tokens: usize) -> Re
 pub fn recall_vault(
     conn: &Connection,
     query: &str,
+    project: &str,
     role: Option<&str>,
     limit: usize,
 ) -> Result<Vec<VaultRecallHit>> {
@@ -173,23 +197,25 @@ pub fn recall_vault(
     if fts_q.is_empty() {
         return Ok(Vec::new());
     }
+    let clean_proj = validate_project(project)?;
+    let proj_scope = format!("project:{clean_proj}");
     let lim = limit.clamp(1, 20) as i64;
 
     let mut hits = Vec::new();
     if let Some(r) = role {
         let clean_role = validate_role(r)?;
-        let role_scope = format!("role:{clean_role}");
+        let role_scope = format!("project:{clean_proj}:role:{clean_role}");
         let mut stmt = conn
             .prepare(
                 "SELECT doc_path, scope, title, summary, bm25(vault_docs_fts) AS rank
                  FROM vault_docs_fts
-                 WHERE vault_docs_fts MATCH ?1 AND scope IN ('core', ?2)
+                 WHERE vault_docs_fts MATCH ?1 AND scope IN ('global', ?2, ?3)
                  ORDER BY rank ASC
-                 LIMIT ?3",
+                 LIMIT ?4",
             )
             .map_err(|e| PctxError::Config(format!("prepare recall_vault scoped: {e}")))?;
         let rows = stmt
-            .query_map(params![fts_q, role_scope, lim], |row| {
+            .query_map(params![fts_q, proj_scope, role_scope, lim], |row| {
                 Ok(VaultRecallHit {
                     doc_path: row.get(0)?,
                     scope: row.get(1)?,
@@ -205,13 +231,13 @@ pub fn recall_vault(
             .prepare(
                 "SELECT doc_path, scope, title, summary, bm25(vault_docs_fts) AS rank
                  FROM vault_docs_fts
-                 WHERE vault_docs_fts MATCH ?1
+                 WHERE vault_docs_fts MATCH ?1 AND scope IN ('global', ?2)
                  ORDER BY rank ASC
-                 LIMIT ?2",
+                 LIMIT ?3",
             )
-            .map_err(|e| PctxError::Config(format!("prepare recall_vault all: {e}")))?;
+            .map_err(|e| PctxError::Config(format!("prepare recall_vault project: {e}")))?;
         let rows = stmt
-            .query_map(params![fts_q, lim], |row| {
+            .query_map(params![fts_q, proj_scope, lim], |row| {
                 Ok(VaultRecallHit {
                     doc_path: row.get(0)?,
                     scope: row.get(1)?,
@@ -220,7 +246,7 @@ pub fn recall_vault(
                     score: -row.get::<_, f64>(4)?,
                 })
             })
-            .map_err(|e| PctxError::Config(format!("query recall_vault all: {e}")))?;
+            .map_err(|e| PctxError::Config(format!("query recall_vault project: {e}")))?;
         hits.extend(rows.flatten());
     }
 
@@ -394,9 +420,11 @@ fn read_skill_body(vault_dir: &Path, doc_path: &str) -> Option<String> {
 
 pub fn board_for_role(
     conn: &Connection,
+    project: &str,
     role: Option<&str>,
     include_done: bool,
 ) -> Result<Vec<BoardTask>> {
+    let clean_proj = validate_project(project)?;
     let status_filter = if include_done {
         ""
     } else {
@@ -408,7 +436,7 @@ pub fn board_for_role(
         let sql = format!(
             "SELECT id, doc_path, line_num, task_id, role, status, priority, text
              FROM vault_tasks
-             WHERE role = ?1 {status_filter}
+             WHERE project = ?1 AND role = ?2 {status_filter}
              ORDER BY priority ASC, line_num ASC
              LIMIT 50"
         );
@@ -416,7 +444,7 @@ pub fn board_for_role(
             .prepare(&sql)
             .map_err(|e| PctxError::Config(format!("prepare board scoped: {e}")))?;
         let rows = stmt
-            .query_map(params![clean_role], |row| {
+            .query_map(params![clean_proj, clean_role], |row| {
                 Ok(BoardTask {
                     id: row.get(0)?,
                     doc_path: row.get(1)?,
@@ -434,15 +462,15 @@ pub fn board_for_role(
         let sql = format!(
             "SELECT id, doc_path, line_num, task_id, role, status, priority, text
              FROM vault_tasks
-             WHERE 1=1 {status_filter}
+             WHERE project = ?1 {status_filter}
              ORDER BY role ASC, priority ASC, line_num ASC
              LIMIT 100"
         );
         let mut stmt = conn
             .prepare(&sql)
-            .map_err(|e| PctxError::Config(format!("prepare board all: {e}")))?;
+            .map_err(|e| PctxError::Config(format!("prepare board project: {e}")))?;
         let rows = stmt
-            .query_map([], |row| {
+            .query_map(params![clean_proj], |row| {
                 Ok(BoardTask {
                     id: row.get(0)?,
                     doc_path: row.get(1)?,
@@ -454,7 +482,7 @@ pub fn board_for_role(
                     text: row.get(7)?,
                 })
             })
-            .map_err(|e| PctxError::Config(format!("query board all: {e}")))?;
+            .map_err(|e| PctxError::Config(format!("query board project: {e}")))?;
         tasks.extend(rows.flatten());
     }
     Ok(tasks)
@@ -463,34 +491,36 @@ pub fn board_for_role(
 pub fn update_task_atomic(
     conn: &mut Connection,
     vault_dir: &Path,
+    project: &str,
     role: &str,
     task_id_or_line: &str,
     done: bool,
 ) -> Result<String> {
+    let clean_proj = validate_project(project)?;
     let clean_role = validate_role(role)?;
     let (doc_path, line_num, expected_hash): (String, usize, String) =
         if let Ok(line_n) = task_id_or_line.trim().parse::<i64>() {
             conn.query_row(
                 "SELECT doc_path, line_num, line_hash FROM vault_tasks
-                 WHERE role = ?1 AND line_num = ?2 LIMIT 1",
-                params![clean_role, line_n],
+                 WHERE project = ?1 AND role = ?2 AND line_num = ?3 LIMIT 1",
+                params![clean_proj, clean_role, line_n],
                 |r| Ok((r.get(0)?, r.get::<_, i64>(1)? as usize, r.get(2)?)),
             )
         } else {
             conn.query_row(
                 "SELECT doc_path, line_num, line_hash FROM vault_tasks
-                 WHERE role = ?1 AND task_id = ?2 LIMIT 1",
-                params![clean_role, task_id_or_line.trim()],
+                 WHERE project = ?1 AND role = ?2 AND task_id = ?3 LIMIT 1",
+                params![clean_proj, clean_role, task_id_or_line.trim()],
                 |r| Ok((r.get(0)?, r.get::<_, i64>(1)? as usize, r.get(2)?)),
             )
         }
         .map_err(|e| {
             PctxError::Config(format!(
-                "task '{task_id_or_line}' not found for role '{clean_role}': {e}"
+                "task '{task_id_or_line}' not found for project '{clean_proj}' role '{clean_role}': {e}"
             ))
         })?;
 
-    let abs_path = resolve_role_path(vault_dir, &clean_role, &doc_path)?;
+    let abs_path = resolve_role_path(vault_dir, &clean_proj, &clean_role, &doc_path)?;
     let raw = fs::read_to_string(&abs_path)?;
     let line_ending = if raw.contains("\r\n") { "\r\n" } else { "\n" };
     let had_trailing_nl = raw.ends_with('\n');
@@ -536,17 +566,19 @@ pub fn update_task_atomic(
 pub fn append_checkpoint_atomic(
     conn: &mut Connection,
     vault_dir: &Path,
+    project: &str,
     role: &str,
     summary: &str,
     next_step: Option<&str>,
 ) -> Result<PathBuf> {
+    let clean_proj = validate_project(project)?;
     let clean_role = validate_role(role)?;
-    let rel = format!("01_roles/{clean_role}/handoff.md");
-    let abs = resolve_role_path(vault_dir, &clean_role, &rel)?;
+    let rel = format!("01_projects/{clean_proj}/roles/{clean_role}/handoff.md");
+    let abs = resolve_role_path(vault_dir, &clean_proj, &clean_role, &rel)?;
 
     let existing = fs::read_to_string(&abs).unwrap_or_else(|_| {
         format!(
-            "---\ntype: handoff\nid: role-{clean_role}-handoff\nscope: role:{clean_role}\nrole: {clean_role}\nstatus: active\npriority: 2\n---\n# Handoff — {clean_role}\n"
+            "---\ntype: handoff\nid: {clean_proj}-role-{clean_role}-handoff\nscope: project:{clean_proj}:role:{clean_role}\nproject: {clean_proj}\nrole: {clean_role}\nstatus: active\npriority: 2\n---\n# Handoff — {clean_role} ({clean_proj})\n"
         )
     });
 
@@ -572,16 +604,27 @@ pub fn append_checkpoint_atomic(
     Ok(abs)
 }
 
-fn resolve_role_path(vault_dir: &Path, role: &str, rel_doc_path: &str) -> Result<PathBuf> {
-    let expected_prefix = format!("01_roles/{role}/");
+fn resolve_role_path(
+    vault_dir: &Path,
+    project: &str,
+    role: &str,
+    rel_doc_path: &str,
+) -> Result<PathBuf> {
+    let expected_prefix = format!("01_projects/{project}/roles/{role}/");
     let norm = rel_doc_path.replace('\\', "/");
     if !norm.starts_with(&expected_prefix) || norm.contains("..") {
         return Err(PctxError::Config(format!(
             "scope violation: '{rel_doc_path}' is outside '{expected_prefix}'"
         )));
     }
-    let role_root = fs::canonicalize(vault_dir.join("01_roles").join(role))
-        .map_err(|e| PctxError::Config(format!("role dir missing: {e}")))?;
+    let role_root = fs::canonicalize(
+        vault_dir
+            .join("01_projects")
+            .join(project)
+            .join("roles")
+            .join(role),
+    )
+    .map_err(|e| PctxError::Config(format!("role dir missing: {e}")))?;
     let target = vault_dir.join(&norm);
     if target.exists() {
         let canon = fs::canonicalize(&target)?;

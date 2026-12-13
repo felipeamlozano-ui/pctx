@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 use crate::brain::store::BrainStore;
 use crate::types::Result;
 use crate::vault::ops::{append_checkpoint_atomic, brief_for_role};
-use crate::vault::resolve_vault_dir;
+use crate::vault::{resolve_project, resolve_vault_dir};
 use crate::vault::sync::sync_vault;
 
 const PROJECT_MARKERS: &[&str] = &[
@@ -127,11 +127,13 @@ pub fn run_session_start_hook_with_vault(
 
     let vdir = resolve_vault_dir(None);
     let has_vault = vdir.exists();
+    let project = resolve_project(&vdir, workspace, None);
 
     let briefing = if sync_vault_flag && has_vault {
         let mut store = BrainStore::open(workspace)?;
         let _ = sync_vault(store.conn_mut(), &vdir);
-        let role_brief = brief_for_role(store.conn(), &role, budget.min(350)).unwrap_or_default();
+        let role_brief =
+            brief_for_role(store.conn(), &project, &role, budget.min(350)).unwrap_or_default();
         let brain_brief = store.session_briefing_readonly(budget)?;
         combine_briefs(&brain_brief, &role_brief)
     } else {
@@ -139,7 +141,7 @@ pub fn run_session_start_hook_with_vault(
         let brain_brief = store.session_briefing_readonly(budget)?;
         if has_vault {
             let role_brief =
-                brief_for_role(store.conn(), &role, budget.min(350)).unwrap_or_default();
+                brief_for_role(store.conn(), &project, &role, budget.min(350)).unwrap_or_default();
             combine_briefs(&brain_brief, &role_brief)
         } else {
             brain_brief
@@ -278,7 +280,12 @@ pub fn run_checkpoint(
             .map(ToString::to_string)
             .or_else(|| std::env::var("PCTX_ROLE").ok().filter(|s| !s.trim().is_empty()))
             .unwrap_or_else(|| "orchestrator".to_string());
-        let _ = append_checkpoint_atomic(store.conn_mut(), &vdir, &role, &summary, None);
+        let project = resolve_project(
+            &vdir,
+            &ws,
+            stdin_json.and_then(|v| v.get("project").and_then(Value::as_str)),
+        );
+        let _ = append_checkpoint_atomic(store.conn_mut(), &vdir, &project, &role, &summary, None);
     }
     Ok(id)
 }
