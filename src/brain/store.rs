@@ -548,6 +548,7 @@ impl BrainStore {
     }
 
     fn top_hot_files(&self, limit: usize) -> Result<Vec<String>> {
+        let fetch_limit = (limit.saturating_mul(10)).max(50) as i64;
         let mut stmt = self
             .conn
             .prepare(
@@ -558,9 +559,11 @@ impl BrainStore {
             )
             .map_err(|e| PctxError::Config(format!("prepare hot files: {e}")))?;
         let mut paths: Vec<String> = stmt
-            .query_map(params![limit as i64], |r| r.get::<_, String>(0))
+            .query_map(params![fetch_limit], |r| r.get::<_, String>(0))
             .map_err(|e| PctxError::Config(format!("query hot files: {e}")))?
             .flatten()
+            .filter(|p| is_path_within_workspace(&self.workspace, p))
+            .take(limit)
             .collect();
 
         if paths.is_empty() {
@@ -572,9 +575,11 @@ impl BrainStore {
                 )
                 .map_err(|e| PctxError::Config(format!("prepare fallback hot files: {e}")))?;
             paths = fallback
-                .query_map(params![limit as i64], |r| r.get::<_, String>(0))
+                .query_map(params![fetch_limit], |r| r.get::<_, String>(0))
                 .map_err(|e| PctxError::Config(format!("query fallback hot files: {e}")))?
                 .flatten()
+                .filter(|p| is_path_within_workspace(&self.workspace, p))
+                .take(limit)
                 .collect();
         }
 
@@ -741,5 +746,120 @@ fn single_line(s: &str, max_chars: usize) -> String {
         let mut out: String = flat.chars().take(max_chars.saturating_sub(1)).collect();
         out.push('…');
         out
+    }
+}
+
+pub(crate) fn is_path_within_workspace(workspace: &Path, stored_path: &str) -> bool {
+    let trimmed = stored_path.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+
+    let p = Path::new(trimmed);
+    if p.components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return false;
+    }
+
+    let is_abs_like = p.is_absolute()
+        || trimmed.starts_with('/')
+        || trimmed.starts_with('\\')
+        || (trimmed.as_bytes().get(1) == Some(&b':')
+            && trimmed
+                .as_bytes()
+                .first()
+                .is_some_and(|b| b.is_ascii_alphabetic()));
+
+    if !is_abs_like {
+        return true;
+    }
+
+    let ws_norm = workspace
+        .to_string_lossy()
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_string();
+    let path_norm = trimmed.replace('\\', "/");
+
+    #[cfg(windows)]
+    let (ws_cmp, path_cmp) = (ws_norm.to_ascii_lowercase(), path_norm.to_ascii_lowercase());
+    #[cfg(not(windows))]
+    let (ws_cmp, path_cmp) = (ws_norm, path_norm);
+
+    if ws_cmp.is_empty() {
+        return false;
+    }
+
+    path_cmp == ws_cmp
+        || path_cmp
+            .strip_prefix(&ws_cmp)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn top_hot_files_filters_out_external_paths() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("pctx_hot_files_test_{nanos}"));
+        let ws = dir.join("TupiLingo");
+        fs::create_dir_all(&ws).expect("mkdir ws");
+        let store = BrainStore::open(&ws).expect("open store");
+
+        store
+            .conn()
+            .execute(
+                "INSERT INTO indexed_files (path, mtime_ns, size, hash, lang) VALUES (?1, 1, 10, 'h1', 'rust')",
+                params!["C:/Users/Felipe/Downloads/RustCore/src/main.rs"],
+            )
+            .unwrap();
+        store
+            .conn()
+            .execute(
+                "INSERT INTO file_activity (path, touch_count, last_touched) VALUES (?1, 99, 9999999999)",
+                params!["C:/Users/Felipe/Downloads/RustCore/src/main.rs"],
+            )
+            .unwrap();
+
+        store
+            .conn()
+            .execute(
+                "INSERT INTO indexed_files (path, mtime_ns, size, hash, lang) VALUES (?1, 1, 10, 'h2', 'python')",
+                params!["C:/Users/Felipe/.gemini/antigravity/brain/abc/scratch/check.py"],
+            )
+            .unwrap();
+        store
+            .conn()
+            .execute(
+                "INSERT INTO file_activity (path, touch_count, last_touched) VALUES (?1, 88, 9999999998)",
+                params!["C:/Users/Felipe/.gemini/antigravity/brain/abc/scratch/check.py"],
+            )
+            .unwrap();
+
+        store
+            .conn()
+            .execute(
+                "INSERT INTO indexed_files (path, mtime_ns, size, hash, lang) VALUES (?1, 1, 10, 'h3', 'dart')",
+                params!["frontend/tupi_lingo/lib/main.dart"],
+            )
+            .unwrap();
+        store
+            .conn()
+            .execute(
+                "INSERT INTO file_activity (path, touch_count, last_touched) VALUES (?1, 5, 1000)",
+                params!["frontend/tupi_lingo/lib/main.dart"],
+            )
+            .unwrap();
+
+        let hot = store.top_hot_files(5).expect("top_hot_files");
+        assert_eq!(hot, vec!["frontend/tupi_lingo/lib/main.dart".to_string()]);
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
     }
 }
