@@ -16,6 +16,8 @@ pub enum PctxError {
     Json(#[from] serde_json::Error),
     #[error("toml error: {0}")]
     Toml(#[from] toml::de::Error),
+    #[error("sqlite error: {0}")]
+    Sqlite(#[from] rusqlite::Error),
 }
 
 pub type Result<T> = std::result::Result<T, PctxError>;

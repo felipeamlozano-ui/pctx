@@ -5,6 +5,7 @@ pub mod core;
 pub mod mcp;
 pub mod stages;
 pub mod types;
+pub mod vault;
 pub mod web;
 
 #[cfg(test)]

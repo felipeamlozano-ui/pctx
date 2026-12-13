@@ -3,13 +3,13 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
 
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 
 use crate::brain::indexer::{
     index_single_file, index_workspace, normalize_rel_path, now_unix, IndexStats,
 };
-use crate::brain::schema::init_schema;
+use crate::brain::schema::{apply_readonly_pragmas, init_schema, SCHEMA_VERSION};
 use crate::brain::tokens::{build_fts_query, split_code_identifiers};
 use crate::core::ports::{ApproxTokenizer, Tokenizer};
 use crate::types::{PctxError, Result};
@@ -93,13 +93,45 @@ impl BrainStore {
         let db_path = pctx_dir.join("brain.db");
         let conn = Connection::open(&db_path)
             .map_err(|e| PctxError::Config(format!("failed to open brain.db: {e}")))?;
-        conn.busy_timeout(Duration::from_millis(5000))
+        conn.busy_timeout(Duration::from_millis(3000))
             .map_err(|e| PctxError::Config(format!("sqlite busy_timeout: {e}")))?;
         init_schema(&conn)?;
         Ok(Self {
             workspace: workspace.to_path_buf(),
             conn,
         })
+    }
+
+    pub fn open_readonly(workspace: &Path) -> Result<Self> {
+        let db_path = workspace.join(".pctx").join("brain.db");
+        if !db_path.exists() {
+            return Self::open(workspace);
+        }
+        let conn = Connection::open_with_flags(
+            &db_path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(|e| PctxError::Config(format!("failed to open brain.db readonly: {e}")))?;
+        apply_readonly_pragmas(&conn)?;
+        let ver: i32 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap_or(0);
+        if ver < SCHEMA_VERSION {
+            drop(conn);
+            return Self::open(workspace);
+        }
+        Ok(Self {
+            workspace: workspace.to_path_buf(),
+            conn,
+        })
+    }
+
+    pub fn conn(&self) -> &Connection {
+        &self.conn
+    }
+
+    pub fn conn_mut(&mut self) -> &mut Connection {
+        &mut self.conn
     }
 
     pub fn db_path(&self) -> PathBuf {

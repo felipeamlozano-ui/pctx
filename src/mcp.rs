@@ -16,6 +16,10 @@ use crate::core::math::TurnTelemetry;
 use crate::core::memory::{mem_put, mem_search, mem_sync};
 use crate::stages::restore::RestoreStage;
 use crate::types::{Ctx, Intent, Result, RunMetric, TaskKind};
+use crate::vault::ops::{
+    append_checkpoint_atomic, board_for_role, recall_vault, skill_match, update_task_atomic,
+};
+use crate::vault::resolve_vault_dir;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum McpProfile {
@@ -104,11 +108,66 @@ pub fn tool_schemas(profile: McpProfile) -> Value {
                         "type": "string",
                         "description": "Absolute path to the current project workspace root"
                     },
-                    "kind": { "type": "string", "enum": ["memory", "symbol", "both"] },
+                    "kind": { "type": "string", "enum": ["memory", "symbol", "both", "vault"] },
+                    "role": { "type": "string", "description": "Optional role scope filter (core + role:<cargo>)" },
                     "limit": { "type": "integer" },
                     "include_stale": { "type": "boolean" }
                 },
                 "required": ["query", "workspace"]
+            }
+        }),
+        json!({
+            "name": "pctx_skill_match",
+            "description": "Route a prompt to the top-k matching skills from the Obsidian Vault via FTS5 triggers.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "prompt": { "type": "string" },
+                    "workspace": { "type": "string" },
+                    "k": { "type": "integer" }
+                },
+                "required": ["prompt", "workspace"]
+            }
+        }),
+        json!({
+            "name": "pctx_board",
+            "description": "Read open/done tasks from the Obsidian Vault board, strictly isolated by role.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "workspace": { "type": "string" },
+                    "role": { "type": "string" },
+                    "include_done": { "type": "boolean" }
+                },
+                "required": ["workspace"]
+            }
+        }),
+        json!({
+            "name": "pctx_task_update",
+            "description": "Atomically toggle a task checkbox (- [ ] / - [x]) in the role's Obsidian tasks.md.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "workspace": { "type": "string" },
+                    "role": { "type": "string" },
+                    "task_id": { "type": "string" },
+                    "done": { "type": "boolean" }
+                },
+                "required": ["workspace", "role", "task_id", "done"]
+            }
+        }),
+        json!({
+            "name": "pctx_handoff",
+            "description": "Persist a role checkpoint in Obsidian handoff.md or compile workspace handoff snapshot.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "workspace": { "type": "string" },
+                    "role": { "type": "string" },
+                    "summary": { "type": "string" },
+                    "next_step": { "type": "string" },
+                    "max_tokens": { "type": "integer" }
+                }
             }
         }),
         json!({
@@ -299,23 +358,88 @@ pub fn dispatch_tool(name: &str, args: &Value, default_ws: &Path, rules_dir: &Pa
                 Err(msg) => return text_result(&msg),
             };
             let query = args.get("query").and_then(Value::as_str).unwrap_or("");
-            let kind = args
-                .get("kind")
-                .and_then(Value::as_str)
-                .map(RecallKind::parse)
-                .unwrap_or(RecallKind::Both);
+            let kind_str = args.get("kind").and_then(Value::as_str).unwrap_or("both");
+            let role = args.get("role").and_then(Value::as_str);
             let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(5) as usize;
             let include_stale = args
                 .get("include_stale")
                 .and_then(Value::as_bool)
                 .unwrap_or(true);
-            match BrainStore::open(&ws).and_then(|mut s| {
-                if s.is_index_empty() {
-                    let _ = s.index_workspace()?;
+            if kind_str.eq_ignore_ascii_case("vault") {
+                match BrainStore::open_readonly(&ws)
+                    .and_then(|s| recall_vault(s.conn(), query, role, limit))
+                {
+                    Ok(hits) => text_result(&serde_json::to_string_pretty(&hits).unwrap_or_default()),
+                    Err(e) => text_result(&format!("error: {e}")),
                 }
-                s.recall(query, kind, limit, include_stale)
-            }) {
-                Ok(res) => text_result(&format_recall_compact(&res)),
+            } else {
+                let kind = RecallKind::parse(kind_str);
+                match BrainStore::open(&ws).and_then(|mut s| {
+                    if s.is_index_empty() {
+                        let _ = s.index_workspace()?;
+                    }
+                    let res = s.recall(query, kind, limit, include_stale)?;
+                    let vhits = recall_vault(s.conn(), query, role, limit).unwrap_or_default();
+                    Ok((res, vhits))
+                }) {
+                    Ok((res, vhits)) => {
+                        let mut out = format_recall_compact(&res);
+                        if !vhits.is_empty() {
+                            out.push_str("\n## Vault\n");
+                            for h in vhits {
+                                out.push_str(&format!("[{}] {} — {}\n", h.scope, h.doc_path, h.summary));
+                            }
+                        }
+                        text_result(&out)
+                    }
+                    Err(e) => text_result(&format!("error: {e}")),
+                }
+            }
+        }
+        "pctx_skill_match" => {
+            let ws = match require_valid_workspace(args) {
+                Ok(p) => p,
+                Err(msg) => return text_result(&msg),
+            };
+            let prompt = args.get("prompt").and_then(Value::as_str).unwrap_or("");
+            let k = args.get("k").and_then(Value::as_u64).unwrap_or(3) as usize;
+            match BrainStore::open_readonly(&ws)
+                .and_then(|s| skill_match(s.conn(), prompt, k))
+            {
+                Ok(hits) => text_result(&serde_json::to_string_pretty(&hits).unwrap_or_default()),
+                Err(e) => text_result(&format!("error: {e}")),
+            }
+        }
+        "pctx_board" => {
+            let ws = match require_valid_workspace(args) {
+                Ok(p) => p,
+                Err(msg) => return text_result(&msg),
+            };
+            let role = args.get("role").and_then(Value::as_str);
+            let include_done = args
+                .get("include_done")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            match BrainStore::open_readonly(&ws)
+                .and_then(|s| board_for_role(s.conn(), role, include_done))
+            {
+                Ok(tasks) => text_result(&serde_json::to_string_pretty(&tasks).unwrap_or_default()),
+                Err(e) => text_result(&format!("error: {e}")),
+            }
+        }
+        "pctx_task_update" => {
+            let ws = match require_valid_workspace(args) {
+                Ok(p) => p,
+                Err(msg) => return text_result(&msg),
+            };
+            let role = args.get("role").and_then(Value::as_str).unwrap_or("");
+            let task_id = args.get("task_id").and_then(Value::as_str).unwrap_or("");
+            let done = args.get("done").and_then(Value::as_bool).unwrap_or(true);
+            let vdir = resolve_vault_dir(None);
+            match BrainStore::open(&ws)
+                .and_then(|mut s| update_task_atomic(s.conn_mut(), &vdir, role, task_id, done))
+            {
+                Ok(line) => text_result(&json!({ "ok": true, "line": line }).to_string()),
                 Err(e) => text_result(&format!("error: {e}")),
             }
         }
@@ -447,13 +571,33 @@ pub fn dispatch_tool(name: &str, args: &Value, default_ws: &Path, rules_dir: &Pa
                 .get("next_step")
                 .and_then(Value::as_str)
                 .unwrap_or("Continue next task");
-            let max_tokens = args
-                .get("max_tokens")
-                .and_then(Value::as_u64)
-                .unwrap_or(1500) as usize;
-            match compile_workspace_handoff(&ws, next_step, max_tokens) {
-                Ok(art) => text_result(&serde_json::to_string_pretty(&art).unwrap_or_default()),
-                Err(e) => text_result(&format!("error: {e}")),
+            if let Some(role) = args.get("role").and_then(Value::as_str) {
+                let ws = match require_valid_workspace(args) {
+                    Ok(p) => p,
+                    Err(msg) => return text_result(&msg),
+                };
+                let summary = args
+                    .get("summary")
+                    .and_then(Value::as_str)
+                    .unwrap_or(next_step);
+                let vdir = resolve_vault_dir(None);
+                match BrainStore::open(&ws).and_then(|mut s| {
+                    append_checkpoint_atomic(s.conn_mut(), &vdir, role, summary, Some(next_step))
+                }) {
+                    Ok(path) => text_result(
+                        &json!({ "ok": true, "handoff_path": path.to_string_lossy() }).to_string(),
+                    ),
+                    Err(e) => text_result(&format!("error: {e}")),
+                }
+            } else {
+                let max_tokens = args
+                    .get("max_tokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(1500) as usize;
+                match compile_workspace_handoff(&ws, next_step, max_tokens) {
+                    Ok(art) => text_result(&serde_json::to_string_pretty(&art).unwrap_or_default()),
+                    Err(e) => text_result(&format!("error: {e}")),
+                }
             }
         }
         "pctx_graph_query" => {

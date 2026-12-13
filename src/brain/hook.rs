@@ -103,14 +103,23 @@ pub fn run_session_start_hook(workspace: &Path, budget: usize) -> Result<Value> 
     }
 
     let db_path = workspace.join(".pctx").join("brain.db");
-    if !db_path.exists() {
+    let Ok(meta) = fs::metadata(&db_path) else {
         spawn_background_index(workspace);
         return Ok(json!({}));
-    }
+    };
 
-    let store = BrainStore::open(workspace)?;
+    let store = BrainStore::open_readonly(workspace)?;
     let briefing = store.session_briefing_readonly(budget)?;
-    spawn_background_index(workspace);
+
+    let should_reindex = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.elapsed().ok())
+        .map(|d| d.as_secs() >= 30)
+        .unwrap_or(true);
+    if should_reindex {
+        spawn_background_index(workspace);
+    }
 
     if briefing.trim().is_empty() || !briefing.contains('\n') {
         return Ok(json!({}));

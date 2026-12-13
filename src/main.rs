@@ -8,12 +8,16 @@ use pctx::brain::hook::{
     evaluate_read_guard, read_stdin_json_if_piped, resolve_workspace, run_checkpoint, run_index,
     run_post_edit, run_session_start_hook,
 };
+use pctx::brain::store::{format_recall_compact, BrainStore, RecallKind};
 use pctx::context::{
     compile_workspace_handoff, expand_file, load_profile, prepare, record_session_turn,
 };
 use pctx::core::math::TurnTelemetry;
 use pctx::mcp::{run_stdio_server_with_profile, McpProfile};
 use pctx::types::Ctx;
+use pctx::vault::ops::{append_checkpoint_atomic, brief_for_role, recall_vault};
+use pctx::vault::resolve_vault_dir;
+use pctx::vault::sync::sync_vault;
 use pctx::web::serve_panel;
 
 const EMBEDDED_SKILL: &str = include_str!("../skills/pctx/SKILL.md");
@@ -74,6 +78,37 @@ enum Command {
         next_step: String,
         #[arg(long, default_value_t = 1500)]
         max_tokens: usize,
+    },
+    Sync {
+        #[arg(long)]
+        vault: Option<PathBuf>,
+    },
+    Brief {
+        #[arg(long)]
+        role: String,
+        #[arg(long, default_value_t = 350)]
+        budget: usize,
+        #[arg(long)]
+        vault: Option<PathBuf>,
+    },
+    Checkpoint {
+        #[arg(long)]
+        role: String,
+        #[arg(long)]
+        summary: Option<String>,
+        #[arg(long)]
+        next_step: Option<String>,
+        #[arg(long)]
+        vault: Option<PathBuf>,
+    },
+    Recall {
+        query: String,
+        #[arg(long)]
+        role: Option<String>,
+        #[arg(long, default_value_t = 5)]
+        limit: usize,
+        #[arg(long)]
+        vault: Option<PathBuf>,
     },
 }
 
@@ -189,6 +224,64 @@ fn main() {
             let art = compile_workspace_handoff(&cli.workspace, &next_step, max_tokens)
                 .expect("handoff failed");
             println!("{}", art.markdown);
+        }
+        Command::Sync { vault } => {
+            let vdir = resolve_vault_dir(vault.as_deref());
+            let mut store = BrainStore::open(&cli.workspace).expect("open brain.db");
+            let stats = sync_vault(store.conn_mut(), &vdir).expect("vault sync failed");
+            println!("{}", serde_json::to_string(&stats).expect("json"));
+        }
+        Command::Brief {
+            role,
+            budget,
+            vault,
+        } => {
+            let vdir = resolve_vault_dir(vault.as_deref());
+            let store = BrainStore::open_readonly(&cli.workspace).expect("open brain.db");
+            let out = brief_for_role(store.conn(), &role, budget).unwrap_or_else(|_| {
+                let mut rw = BrainStore::open(&cli.workspace).expect("open brain.db");
+                let _ = sync_vault(rw.conn_mut(), &vdir);
+                brief_for_role(rw.conn(), &role, budget).expect("brief failed")
+            });
+            println!("{out}");
+        }
+        Command::Checkpoint {
+            role,
+            summary,
+            next_step,
+            vault,
+        } => {
+            let vdir = resolve_vault_dir(vault.as_deref());
+            let sum = summary.unwrap_or_else(|| "Checkpoint registrado via CLI".to_string());
+            let mut store = BrainStore::open(&cli.workspace).expect("open brain.db");
+            let path = append_checkpoint_atomic(
+                store.conn_mut(),
+                &vdir,
+                &role,
+                &sum,
+                next_step.as_deref(),
+            )
+            .expect("checkpoint failed");
+            println!("{}", path.display());
+        }
+        Command::Recall {
+            query,
+            role,
+            limit,
+            vault: _,
+        } => {
+            let store = BrainStore::open_readonly(&cli.workspace).expect("open brain.db");
+            let vhits = recall_vault(store.conn(), &query, role.as_deref(), limit)
+                .expect("vault recall failed");
+            for h in &vhits {
+                println!("[{}] {} — {}", h.scope, h.doc_path, h.summary);
+            }
+            if vhits.is_empty() {
+                let res = store
+                    .recall(&query, RecallKind::Both, limit, true)
+                    .expect("brain recall failed");
+                println!("{}", format_recall_compact(&res));
+            }
         }
     }
 }
