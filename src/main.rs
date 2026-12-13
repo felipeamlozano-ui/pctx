@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 
 use pctx::brain::hook::{
     evaluate_read_guard, read_stdin_json_if_piped, resolve_workspace, run_checkpoint, run_index,
-    run_post_edit, run_session_start_hook,
+    run_post_edit, run_session_start_hook_with_vault,
 };
 use pctx::brain::store::{format_recall_compact, BrainStore, RecallKind};
 use pctx::context::{
@@ -119,6 +119,10 @@ enum HookCommand {
         workspace: Option<PathBuf>,
         #[arg(long, default_value_t = 400)]
         budget: usize,
+        #[arg(long)]
+        sync_vault: bool,
+        #[arg(long)]
+        role: Option<String>,
     },
     Index {
         #[arg(long)]
@@ -388,14 +392,19 @@ fn run_setup(rules_dir: &Path, auto_rule: bool) {
 
 fn run_hook_command(sub: HookCommand) {
     match sub {
-        HookCommand::SessionStart { workspace, budget } => {
+        HookCommand::SessionStart {
+            workspace,
+            budget,
+            sync_vault,
+            role,
+        } => {
             let stdin_json = if workspace.is_none() {
                 read_stdin_json_if_piped()
             } else {
                 None
             };
             let ws = resolve_workspace(workspace.as_deref(), stdin_json.as_ref());
-            match run_session_start_hook(&ws, budget) {
+            match run_session_start_hook_with_vault(&ws, budget, sync_vault, role.as_deref()) {
                 Ok(val) => println!("{}", serde_json::to_string(&val).unwrap_or_else(|_| "{}".into())),
                 Err(_) => println!("{{}}"),
             }

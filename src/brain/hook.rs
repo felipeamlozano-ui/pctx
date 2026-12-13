@@ -7,6 +7,9 @@ use serde_json::{json, Value};
 
 use crate::brain::store::BrainStore;
 use crate::types::Result;
+use crate::vault::ops::{append_checkpoint_atomic, brief_for_role};
+use crate::vault::resolve_vault_dir;
+use crate::vault::sync::sync_vault;
 
 const PROJECT_MARKERS: &[&str] = &[
     ".git",
@@ -98,6 +101,15 @@ pub fn run_index(workspace: &Path) -> Result<()> {
 /// - On cold start (no `brain.db`), spawns detached `pctx hook index` and returns `{}`.
 /// - On warm start, reads briefing from existing `brain.db` (<15ms) and refreshes index in background.
 pub fn run_session_start_hook(workspace: &Path, budget: usize) -> Result<Value> {
+    run_session_start_hook_with_vault(workspace, budget, false, None)
+}
+
+pub fn run_session_start_hook_with_vault(
+    workspace: &Path,
+    budget: usize,
+    sync_vault_flag: bool,
+    role_opt: Option<&str>,
+) -> Result<Value> {
     if !is_valid_project_root(workspace) {
         return Ok(json!({}));
     }
@@ -108,8 +120,31 @@ pub fn run_session_start_hook(workspace: &Path, budget: usize) -> Result<Value> 
         return Ok(json!({}));
     };
 
-    let store = BrainStore::open_readonly(workspace)?;
-    let briefing = store.session_briefing_readonly(budget)?;
+    let role = role_opt
+        .map(ToString::to_string)
+        .or_else(|| std::env::var("PCTX_ROLE").ok().filter(|s| !s.trim().is_empty()))
+        .unwrap_or_else(|| "orchestrator".to_string());
+
+    let vdir = resolve_vault_dir(None);
+    let has_vault = vdir.exists();
+
+    let briefing = if sync_vault_flag && has_vault {
+        let mut store = BrainStore::open(workspace)?;
+        let _ = sync_vault(store.conn_mut(), &vdir);
+        let role_brief = brief_for_role(store.conn(), &role, budget.min(350)).unwrap_or_default();
+        let brain_brief = store.session_briefing_readonly(budget)?;
+        combine_briefs(&brain_brief, &role_brief)
+    } else {
+        let store = BrainStore::open_readonly(workspace)?;
+        let brain_brief = store.session_briefing_readonly(budget)?;
+        if has_vault {
+            let role_brief =
+                brief_for_role(store.conn(), &role, budget.min(350)).unwrap_or_default();
+            combine_briefs(&brain_brief, &role_brief)
+        } else {
+            brain_brief
+        }
+    };
 
     let should_reindex = meta
         .modified()
@@ -134,6 +169,16 @@ pub fn run_session_start_hook(workspace: &Path, budget: usize) -> Result<Value> 
             }
         ]
     }))
+}
+
+fn combine_briefs(brain_brief: &str, role_brief: &str) -> String {
+    if role_brief.trim().is_empty() {
+        return brain_brief.to_string();
+    }
+    if brain_brief.trim().is_empty() {
+        return role_brief.to_string();
+    }
+    format!("{role_brief}\n{brain_brief}")
 }
 
 pub fn run_session_start(workspace: &Path, budget: usize) -> Result<String> {
@@ -224,7 +269,18 @@ pub fn run_checkpoint(
     });
 
     let mut store = BrainStore::open(&ws)?;
-    store.save_handoff_checkpoint(&session_id, &title, &summary, &files, keep_last_n)
+    let id = store.save_handoff_checkpoint(&session_id, &title, &summary, &files, keep_last_n)?;
+
+    let vdir = resolve_vault_dir(None);
+    if vdir.exists() {
+        let role = stdin_json
+            .and_then(|v| v.get("role").and_then(Value::as_str))
+            .map(ToString::to_string)
+            .or_else(|| std::env::var("PCTX_ROLE").ok().filter(|s| !s.trim().is_empty()))
+            .unwrap_or_else(|| "orchestrator".to_string());
+        let _ = append_checkpoint_atomic(store.conn_mut(), &vdir, &role, &summary, None);
+    }
+    Ok(id)
 }
 
 /// Evaluates a PreToolUse `read_file` / `view_file` payload and returns Antigravity
