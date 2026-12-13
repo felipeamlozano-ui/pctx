@@ -7,6 +7,7 @@ use serde::Serialize;
 use crate::brain::tokens::build_fts_query;
 use crate::core::ports::{ApproxTokenizer, Tokenizer};
 use crate::types::{PctxError, Result};
+use crate::vault::frontmatter::parse_markdown_doc;
 use crate::vault::sync::sync_vault;
 
 #[derive(Debug, Clone, Serialize)]
@@ -25,6 +26,10 @@ pub struct SkillMatchHit {
     pub summary: String,
     pub triggers: String,
     pub doc_path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub assets_dir: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
     pub score: f64,
 }
 
@@ -222,36 +227,169 @@ pub fn recall_vault(
     Ok(hits)
 }
 
-pub fn skill_match(conn: &Connection, prompt: &str, k: usize) -> Result<Vec<SkillMatchHit>> {
-    let fts_q = build_fts_query(prompt);
-    if fts_q.is_empty() {
-        return Ok(Vec::new());
-    }
-    let lim = k.clamp(1, 10) as i64;
-    let mut stmt = conn
-        .prepare(
-            "SELECT skill_id, title, summary, triggers, doc_path,
-                    bm25(skills_fts, 4.0, 6.0, 3.0, 2.0, 1.0) AS rank
-             FROM skills_fts
-             WHERE skills_fts MATCH ?1
-             ORDER BY rank ASC
-             LIMIT ?2",
-        )
-        .map_err(|e| PctxError::Config(format!("prepare skill_match: {e}")))?;
-    let rows = stmt
-        .query_map(params![fts_q, lim], |row| {
-            Ok(SkillMatchHit {
-                skill_id: row.get(0)?,
-                title: row.get(1)?,
-                summary: row.get(2)?,
-                triggers: row.get(3)?,
-                doc_path: row.get(4)?,
-                score: -row.get::<_, f64>(5)?,
-            })
-        })
-        .map_err(|e| PctxError::Config(format!("query skill_match: {e}")))?;
+pub fn skill_match(
+    conn: &Connection,
+    vault_dir: &Path,
+    prompt: &str,
+    k: usize,
+    full: bool,
+) -> Result<Vec<SkillMatchHit>> {
+    let lim = k.clamp(1, 10);
+    let mut hits: Vec<SkillMatchHit> = Vec::new();
+    let mut seen_paths = std::collections::HashSet::new();
 
-    Ok(rows.flatten().collect())
+    // 1. Exact skill name/id resolution (guarantees Top-1 for explicit skill names)
+    let raw_norm = prompt.trim().to_ascii_lowercase();
+    let slug: String = raw_norm
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect::<String>()
+        .trim_matches('-')
+        .to_string();
+    let slug_prefixed = format!("skill-{slug}");
+
+    if !slug.is_empty() {
+        let mut exact_stmt = conn
+            .prepare(
+                "SELECT d.doc_id, d.summary, d.path, d.frontmatter_json
+                 FROM vault_docs d
+                 WHERE d.doc_type = 'skill'
+                   AND (d.doc_id = ?1 OR d.doc_id = ?2
+                        OR lower(COALESCE(json_extract(d.frontmatter_json, '$.name'), '')) = ?3)
+                 LIMIT 2",
+            )
+            .map_err(|e| PctxError::Config(format!("prepare exact skill_match: {e}")))?;
+        let exact_rows = exact_stmt
+            .query_map(params![slug, slug_prefixed, raw_norm], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            })
+            .map_err(|e| PctxError::Config(format!("query exact skill_match: {e}")))?;
+        for (doc_id, summary, doc_path, fm_json) in exact_rows.flatten() {
+            if seen_paths.insert(doc_path.clone()) {
+                let (title, triggers, assets_dir) = extract_skill_meta(&fm_json, &doc_id);
+                let body = if full {
+                    read_skill_body(vault_dir, &doc_path)
+                } else {
+                    None
+                };
+                hits.push(SkillMatchHit {
+                    skill_id: doc_id,
+                    title,
+                    summary,
+                    triggers,
+                    doc_path,
+                    assets_dir,
+                    body,
+                    score: 100.0,
+                });
+            }
+        }
+    }
+
+    if hits.len() >= lim {
+        hits.truncate(lim);
+        return Ok(hits);
+    }
+
+    // 2. FTS5 match on triggers/tags/title/summary
+    let fts_q = build_fts_query(prompt);
+    if !fts_q.is_empty() {
+        let mut stmt = conn
+            .prepare(
+                "SELECT s.skill_id, s.title, s.summary, s.triggers, s.doc_path,
+                        bm25(skills_fts, 4.0, 6.0, 3.0, 2.0, 1.0) AS rank,
+                        COALESCE(d.frontmatter_json, '{}')
+                 FROM skills_fts s
+                 LEFT JOIN vault_docs d ON d.path = s.doc_path
+                 WHERE skills_fts MATCH ?1
+                 ORDER BY rank ASC
+                 LIMIT ?2",
+            )
+            .map_err(|e| PctxError::Config(format!("prepare skill_match: {e}")))?;
+        let rows = stmt
+            .query_map(params![fts_q, (lim * 2) as i64], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    -row.get::<_, f64>(5)?,
+                    row.get::<_, String>(6)?,
+                ))
+            })
+            .map_err(|e| PctxError::Config(format!("query skill_match: {e}")))?;
+
+        for (skill_id, title, summary, triggers, doc_path, score, fm_json) in rows.flatten() {
+            if hits.len() >= lim {
+                break;
+            }
+            if seen_paths.insert(doc_path.clone()) {
+                let (_, _, assets_dir) = extract_skill_meta(&fm_json, &skill_id);
+                let body = if full {
+                    read_skill_body(vault_dir, &doc_path)
+                } else {
+                    None
+                };
+                hits.push(SkillMatchHit {
+                    skill_id,
+                    title,
+                    summary,
+                    triggers,
+                    doc_path,
+                    assets_dir,
+                    body,
+                    score,
+                });
+            }
+        }
+    }
+
+    Ok(hits)
+}
+
+pub fn skill_get(conn: &Connection, vault_dir: &Path, id_or_name: &str) -> Result<SkillMatchHit> {
+    let hits = skill_match(conn, vault_dir, id_or_name, 1, true)?;
+    hits.into_iter().next().ok_or_else(|| {
+        PctxError::Config(format!("skill '{id_or_name}' not found in PctxVault"))
+    })
+}
+
+fn extract_skill_meta(fm_json: &str, fallback_id: &str) -> (String, String, Option<String>) {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(fm_json) else {
+        return (fallback_id.to_string(), String::new(), None);
+    };
+    let title = v
+        .get("name")
+        .and_then(|x| x.as_str())
+        .unwrap_or(fallback_id)
+        .to_string();
+    let triggers = v
+        .get("triggers")
+        .and_then(|x| x.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|t| t.as_str())
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .unwrap_or_default();
+    let assets_dir = v
+        .get("assets_dir")
+        .and_then(|x| x.as_str())
+        .map(ToString::to_string);
+    (title, triggers, assets_dir)
+}
+
+fn read_skill_body(vault_dir: &Path, doc_path: &str) -> Option<String> {
+    let raw = fs::read_to_string(vault_dir.join(doc_path)).ok()?;
+    let parsed = parse_markdown_doc(&raw, doc_path, doc_path);
+    Some(parsed.body)
 }
 
 pub fn board_for_role(

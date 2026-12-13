@@ -260,7 +260,7 @@ fn collect_markdown_files(
         let path = entry.path();
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
-        if name_str.starts_with('.') {
+        if name_str.starts_with('.') || name_str == "_assets" {
             continue;
         }
         let Ok(ft) = entry.file_type() else {

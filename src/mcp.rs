@@ -17,7 +17,8 @@ use crate::core::memory::{mem_put, mem_search, mem_sync};
 use crate::stages::restore::RestoreStage;
 use crate::types::{Ctx, Intent, Result, RunMetric, TaskKind};
 use crate::vault::ops::{
-    append_checkpoint_atomic, board_for_role, recall_vault, skill_match, update_task_atomic,
+    append_checkpoint_atomic, board_for_role, recall_vault, skill_get, skill_match,
+    update_task_atomic,
 };
 use crate::vault::resolve_vault_dir;
 
@@ -118,15 +119,28 @@ pub fn tool_schemas(profile: McpProfile) -> Value {
         }),
         json!({
             "name": "pctx_skill_match",
-            "description": "Route a prompt to the top-k matching skills from the Obsidian Vault via FTS5 triggers.",
+            "description": "Route a prompt to the top-k matching skills from the Obsidian Vault via exact name or FTS5 triggers. Pass full=true to load complete Markdown bodies.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "prompt": { "type": "string" },
                     "workspace": { "type": "string" },
-                    "k": { "type": "integer" }
+                    "k": { "type": "integer" },
+                    "full": { "type": "boolean" }
                 },
                 "required": ["prompt", "workspace"]
+            }
+        }),
+        json!({
+            "name": "pctx_skill_get",
+            "description": "Load the complete Markdown workflow and assets_dir of a specific skill by exact name or id.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string" },
+                    "workspace": { "type": "string" }
+                },
+                "required": ["id", "workspace"]
             }
         }),
         json!({
@@ -403,10 +417,24 @@ pub fn dispatch_tool(name: &str, args: &Value, default_ws: &Path, rules_dir: &Pa
             };
             let prompt = args.get("prompt").and_then(Value::as_str).unwrap_or("");
             let k = args.get("k").and_then(Value::as_u64).unwrap_or(3) as usize;
+            let full = args.get("full").and_then(Value::as_bool).unwrap_or(false);
+            let vdir = resolve_vault_dir(None);
             match BrainStore::open_readonly(&ws)
-                .and_then(|s| skill_match(s.conn(), prompt, k))
+                .and_then(|s| skill_match(s.conn(), &vdir, prompt, k, full))
             {
                 Ok(hits) => text_result(&serde_json::to_string_pretty(&hits).unwrap_or_default()),
+                Err(e) => text_result(&format!("error: {e}")),
+            }
+        }
+        "pctx_skill_get" => {
+            let ws = match require_valid_workspace(args) {
+                Ok(p) => p,
+                Err(msg) => return text_result(&msg),
+            };
+            let id = args.get("id").and_then(Value::as_str).unwrap_or("");
+            let vdir = resolve_vault_dir(None);
+            match BrainStore::open_readonly(&ws).and_then(|s| skill_get(s.conn(), &vdir, id)) {
+                Ok(hit) => text_result(&serde_json::to_string_pretty(&hit).unwrap_or_default()),
                 Err(e) => text_result(&format!("error: {e}")),
             }
         }

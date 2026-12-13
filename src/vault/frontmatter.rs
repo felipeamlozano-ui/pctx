@@ -18,6 +18,7 @@ pub struct VaultFrontmatter {
     pub updated_at: Option<String>,
     pub origin: Option<String>,
     pub source_path: Option<String>,
+    pub assets_dir: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -110,6 +111,7 @@ fn infer_frontmatter(fallback_id: &str, rel_path: &str) -> VaultFrontmatter {
         updated_at: None,
         origin: None,
         source_path: None,
+        assets_dir: None,
     }
 }
 

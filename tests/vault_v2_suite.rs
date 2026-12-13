@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use pctx::brain::schema::init_schema;
 use pctx::brain::store::BrainStore;
 use pctx::vault::ops::{
-    append_checkpoint_atomic, board_for_role, brief_for_role, recall_vault, skill_match,
+    append_checkpoint_atomic, board_for_role, brief_for_role, recall_vault, skill_get, skill_match,
     update_task_atomic,
 };
 use pctx::vault::sync::sync_vault;
@@ -182,10 +182,15 @@ fn vault_sync_isolation_and_atomic_task_cas() {
     assert_eq!(fe_board.len(), 2);
     assert!(fe_board.iter().all(|t| t.role == "frontend"));
 
-    // Skill matching
-    let skills = skill_match(store.conn(), "need a flutter widget layout", 3).unwrap();
+    // Skill matching (lightweight + exact Top-1 + full body + assets_dir)
+    let skills = skill_match(store.conn(), &vault, "need a flutter widget layout", 3, false).unwrap();
     assert!(!skills.is_empty());
     assert_eq!(skills[0].skill_id, "skill-flutter-ui");
+    assert!(skills[0].body.is_none());
+
+    let exact = skill_get(store.conn(), &vault, "flutter-ui").unwrap();
+    assert_eq!(exact.skill_id, "skill-flutter-ui");
+    assert!(exact.body.as_deref().unwrap_or("").contains("Flutter UI"));
 
     // Atomic checkbox update
     let line = update_task_atomic(store.conn_mut(), &vault, "frontend", "T-001", true).unwrap();
