@@ -5,7 +5,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde_json::json;
 
 use pctx::brain::hook::{
-    evaluate_read_guard, is_valid_project_root, run_checkpoint, run_post_edit, run_session_start,
+    compact_git_snapshot, evaluate_browser_guard, evaluate_cmd_guard, evaluate_read_guard,
+    is_valid_project_root, run_checkpoint, run_post_edit, run_session_start,
     run_session_start_hook,
 };
 use pctx::brain::store::{format_recall_compact, BrainStore, RecallKind, RememberInput};
@@ -251,6 +252,130 @@ fn hook_contracts_read_guard_post_edit_checkpoint_and_session_start() {
         .as_str()
         .unwrap()
         .contains("[pctx brain | workspace="));
+}
+
+#[test]
+fn browser_guard_blocks_large_scripts_and_heavy_models() {
+    let small_js = "() => ({ url: location.href })";
+    assert!(evaluate_browser_guard(
+        &json!({
+            "toolCall": {
+                "name": "mcp_chrome_devtools_evaluate_script",
+                "args": { "function": small_js }
+            }
+        }),
+        4096
+    )
+    .is_none());
+
+    let big_js = "x".repeat(4200);
+    let deny_js = evaluate_browser_guard(
+        &json!({
+            "toolCall": {
+                "name": "mcp_chrome_devtools_evaluate_script",
+                "args": { "function": big_js }
+            }
+        }),
+        4096,
+    )
+    .unwrap();
+    assert_eq!(deny_js["decision"], "deny");
+
+    let deny_model = evaluate_browser_guard(
+        &json!({
+            "toolCall": {
+                "name": "invoke_subagent",
+                "args": { "TypeName": "browser", "Model": "flash", "Prompt": "open colab" }
+            }
+        }),
+        4096,
+    )
+    .unwrap();
+    assert_eq!(deny_model["decision"], "deny");
+
+    let deny_wait = evaluate_browser_guard(
+        &json!({
+            "toolCall": {
+                "name": "mcp_chrome_devtools_wait_for",
+                "args": { "timeout": 45000 }
+            }
+        }),
+        4096,
+    )
+    .unwrap();
+    assert_eq!(deny_wait["decision"], "deny");
+
+    assert!(evaluate_browser_guard(
+        &json!({
+            "toolCall": {
+                "name": "invoke_subagent",
+                "args": { "TypeName": "browser", "Model": "Gemini Helium (Low)", "Prompt": "open colab" }
+            }
+        }),
+        4096,
+    )
+    .is_none());
+
+    assert!(evaluate_browser_guard(
+        &json!({
+            "toolCall": {
+                "name": "invoke_subagent",
+                "args": {
+                    "TypeName": "browser",
+                    "Model": "inherit",
+                    "Prompt": "[allow-heavy-model] complex visual flow"
+                }
+            }
+        }),
+        4096,
+    )
+    .is_none());
+}
+
+#[test]
+fn read_guard_includes_ast_outline_and_cmd_guard_blocks_dumps() {
+    let ws = TempWorkspace::new("guards_v3");
+    let mut big_rs = String::new();
+    big_rs.push_str("pub fn alpha_entry() {}\n");
+    for i in 0..300 {
+        big_rs.push_str(&format!("// line {i}\n"));
+    }
+    big_rs.push_str("pub fn omega_exit() {}\n");
+    ws.write("src/big.rs", &big_rs);
+    let path = ws.path.join("src/big.rs").to_string_lossy().to_string();
+
+    let deny = evaluate_read_guard(
+        &json!({ "toolCall": { "name": "read_file", "args": { "Path": path } } }),
+        250,
+    )
+    .unwrap();
+    assert_eq!(deny["decision"], "deny");
+    let reason = deny["reason"].as_str().unwrap();
+    assert!(reason.contains("alpha_entry"));
+    assert!(reason.contains("omega_exit"));
+
+    let deny_cmd = evaluate_cmd_guard(&json!({
+        "toolCall": { "name": "run_command", "args": { "CommandLine": "Get-Content foo.log" } }
+    }))
+    .unwrap();
+    assert_eq!(deny_cmd["decision"], "deny");
+
+    assert!(evaluate_cmd_guard(&json!({
+        "toolCall": { "name": "run_command", "args": { "CommandLine": "Get-Content foo.log -Tail 40" } }
+    }))
+    .is_none());
+
+    assert!(evaluate_cmd_guard(&json!({
+        "toolCall": { "name": "run_command", "args": { "CommandLine": "git diff" } }
+    }))
+    .is_some());
+    assert!(evaluate_cmd_guard(&json!({
+        "toolCall": { "name": "run_command", "args": { "CommandLine": "git diff --stat" } }
+    }))
+    .is_none());
+
+    // Non-git temp dir returns empty snapshot safely
+    assert!(compact_git_snapshot(&ws.path).is_empty());
 }
 
 #[test]

@@ -6,10 +6,12 @@ use std::process::{Command, Stdio};
 use serde_json::{json, Value};
 
 use crate::brain::store::BrainStore;
+use crate::core::ast::skeletonizer::AstSkeletonizer;
+use crate::core::ports::AstParser;
 use crate::types::Result;
-use crate::vault::ops::{append_checkpoint_atomic, brief_for_role};
-use crate::vault::{resolve_project, resolve_vault_dir};
+use crate::vault::ops::{append_checkpoint_atomic, brief_for_role_with_graphify};
 use crate::vault::sync::sync_vault;
+use crate::vault::{resolve_project, resolve_project_graphify, resolve_vault_dir};
 
 const PROJECT_MARKERS: &[&str] = &[
     ".git",
@@ -128,25 +130,40 @@ pub fn run_session_start_hook_with_vault(
     let vdir = resolve_vault_dir(None);
     let has_vault = vdir.exists();
     let project = resolve_project(&vdir, workspace, None);
+    let graphify = resolve_project_graphify(&vdir, &project);
 
     let briefing = if sync_vault_flag && has_vault {
         let mut store = BrainStore::open(workspace)?;
         let _ = sync_vault(store.conn_mut(), &vdir);
-        let role_brief =
-            brief_for_role(store.conn(), &project, &role, budget.min(350)).unwrap_or_default();
+        let role_brief = brief_for_role_with_graphify(
+            store.conn(),
+            &project,
+            &role,
+            budget.min(350),
+            graphify.as_ref(),
+        )
+        .unwrap_or_default();
         let brain_brief = store.session_briefing_readonly(budget)?;
         combine_briefs(&brain_brief, &role_brief)
     } else {
         let store = BrainStore::open_readonly(workspace)?;
         let brain_brief = store.session_briefing_readonly(budget)?;
         if has_vault {
-            let role_brief =
-                brief_for_role(store.conn(), &project, &role, budget.min(350)).unwrap_or_default();
+            let role_brief = brief_for_role_with_graphify(
+                store.conn(),
+                &project,
+                &role,
+                budget.min(350),
+                graphify.as_ref(),
+            )
+            .unwrap_or_default();
             combine_briefs(&brain_brief, &role_brief)
         } else {
             brain_brief
         }
     };
+
+    let briefing = combine_briefs(&briefing, &compact_git_snapshot(workspace));
 
     let should_reindex = meta
         .modified()
@@ -286,6 +303,9 @@ pub fn run_checkpoint(
             stdin_json.and_then(|v| v.get("project").and_then(Value::as_str)),
         );
         let _ = append_checkpoint_atomic(store.conn_mut(), &vdir, &project, &role, &summary, None);
+        if kind_label == "stop" {
+            let _ = record_session_telemetry(&vdir, &ws, &project, stdin_json);
+        }
     }
     Ok(id)
 }
@@ -327,14 +347,322 @@ pub fn evaluate_read_guard(stdin_json: &Value, cap: usize) -> Option<Value> {
         return None;
     }
 
-    let reason = format!(
-        "Blocked blind read of {} ({} lines > {} cap). Pass StartLine/EndLine (<=200 lines) or use pctx_recall / quick_outline first.",
-        path_str, line_count, cap
-    );
+    let skeleton_hint = build_compact_ast_hint(path, &bytes, 600);
+    let reason = if skeleton_hint.is_empty() {
+        format!(
+            "Blocked blind read of {} ({} lines > {} cap). Pass StartLine/EndLine (<=200 lines) or use pctx_recall / quick_outline first.",
+            path_str, line_count, cap
+        )
+    } else {
+        format!(
+            "Blocked blind read of {} ({} lines > {} cap). Pass StartLine/EndLine (<=200 lines). Outline: {}",
+            path_str, line_count, cap, skeleton_hint
+        )
+    };
     Some(json!({
         "decision": "deny",
         "reason": reason
     }))
+}
+
+fn build_compact_ast_hint(path: &Path, bytes: &[u8], max_chars: usize) -> String {
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+    let lang = AstSkeletonizer::language_for_ext(ext);
+    if lang == "text" {
+        return String::new();
+    }
+    let content = String::from_utf8_lossy(bytes);
+    let Ok(symbols) = AstSkeletonizer::new().parse_symbols(lang, &content) else {
+        return String::new();
+    };
+    let mut parts = Vec::new();
+    let mut used = 0usize;
+    for sym in symbols.iter().take(24) {
+        let entry = format!("{} L{}-L{}", sym.name, sym.start_line, sym.end_line);
+        let add = entry.len() + if parts.is_empty() { 0 } else { 2 };
+        if used + add > max_chars {
+            break;
+        }
+        used += add;
+        parts.push(entry);
+    }
+    parts.join(", ")
+}
+
+/// Returns a tiny deterministic git status snapshot (<= ~80 tokens) for SessionStart.
+/// Reads `.git/HEAD` directly to avoid an extra subprocess.
+pub fn compact_git_snapshot(workspace: &Path) -> String {
+    let git_dir = workspace.join(".git");
+    if !git_dir.exists() {
+        return String::new();
+    }
+    let branch = fs::read_to_string(git_dir.join("HEAD"))
+        .ok()
+        .map(|s| {
+            let trimmed = s.trim();
+            if let Some(r) = trimmed.strip_prefix("ref: refs/heads/") {
+                r.to_string()
+            } else {
+                trimmed.chars().take(8).collect()
+            }
+        })
+        .unwrap_or_default();
+    let status_out = Command::new("git")
+        .args(["status", "--short", "-uno"])
+        .current_dir(workspace)
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+        .unwrap_or_default();
+    let changed: Vec<&str> = status_out
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if branch.is_empty() && changed.is_empty() {
+        return String::new();
+    }
+    let sample = changed
+        .iter()
+        .take(5)
+        .copied()
+        .collect::<Vec<_>>()
+        .join(", ");
+    if changed.len() > 5 {
+        format!(
+            "[git | branch={branch} | changed={}: {sample}, +{}]",
+            changed.len(),
+            changed.len() - 5
+        )
+    } else if !changed.is_empty() {
+        format!("[git | branch={branch} | changed={}: {sample}]", changed.len())
+    } else {
+        format!("[git | branch={branch} | clean]")
+    }
+}
+
+/// Evaluates a PreToolUse payload for `mcp_chrome_devtools_evaluate_script`,
+/// `mcp_chrome_devtools_wait_for`, or `invoke_subagent` (browser) to prevent
+/// double-emitted large scripts, polling timeouts, and heavy models.
+pub fn evaluate_browser_guard(stdin_json: &Value, max_script_bytes: usize) -> Option<Value> {
+    let tool_name = stdin_json
+        .get("toolCall")
+        .and_then(|tc| tc.get("name"))
+        .or_else(|| stdin_json.get("tool_name"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let input = extract_tool_args(stdin_json);
+
+    if tool_name == "mcp_chrome_devtools_evaluate_script" {
+        if let Some(script) = input.get("function").and_then(Value::as_str) {
+            if script.len() > max_script_bytes {
+                return Some(json!({
+                    "decision": "deny",
+                    "reason": format!(
+                        "Blocked oversized evaluate_script ({} bytes > {} cap). Save the script locally and run it via HTTP /exec (e.g. colab_exec.py) instead of injecting code through the browser.",
+                        script.len(),
+                        max_script_bytes
+                    )
+                }));
+            }
+        }
+        return None;
+    }
+
+    if tool_name == "mcp_chrome_devtools_wait_for" {
+        let timeout_ms = input
+            .get("timeout")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        if timeout_ms > 15_000 {
+            return Some(json!({
+                "decision": "deny",
+                "reason": format!(
+                    "Blocked wait_for with timeout={}ms (>15000ms cap). Return status='running' and poll outside the browser via HTTP /exec or schedule.",
+                    timeout_ms
+                )
+            }));
+        }
+        return None;
+    }
+
+    if tool_name == "invoke_subagent" {
+        let type_name = input
+            .get("TypeName")
+            .or_else(|| input.get("type_name"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if type_name.eq_ignore_ascii_case("browser") {
+            let prompt = input
+                .get("Prompt")
+                .or_else(|| input.get("prompt"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if prompt.contains("[allow-heavy-model]") {
+                return None;
+            }
+            let model = input
+                .get("Model")
+                .or_else(|| input.get("model"))
+                .and_then(Value::as_str)
+                .unwrap_or("inherit");
+            if !matches!(model, "Gemini Helium (Low)" | "flash_lite") {
+                return Some(json!({
+                    "decision": "deny",
+                    "reason": format!(
+                        "Blocked invoke_subagent(browser) with Model='{model}'. Pass Model='Gemini Helium (Low)' (or 'flash_lite') — note that generic 'flash' resolves to hydrogen-tiered-high. Use [allow-heavy-model] in Prompt for explicit override."
+                    )
+                }));
+            }
+        }
+    }
+
+    None
+}
+
+/// Evaluates a PreToolUse `run_command` payload and blocks common unbounded stdout dumps.
+pub fn evaluate_cmd_guard(stdin_json: &Value) -> Option<Value> {
+    let input = extract_tool_args(stdin_json);
+    let cmd = input
+        .get("CommandLine")
+        .or_else(|| input.get("command"))
+        .and_then(Value::as_str)?;
+    let lower = cmd.to_ascii_lowercase();
+    let has_limit = lower.contains("-totalcount")
+        || lower.contains("-tail")
+        || lower.contains("select-object")
+        || lower.contains("measure-object")
+        || lower.contains("--stat")
+        || lower.contains("--name-only")
+        || lower.contains("fold-log");
+    if has_limit {
+        return None;
+    }
+
+    let trimmed = lower.trim();
+    if trimmed.starts_with("get-content ") || trimmed.contains("; get-content ") {
+        return Some(json!({
+            "decision": "deny",
+            "reason": "Blocked unbounded Get-Content. Add -TotalCount 80, -Tail 80, or pipe to Select-Object -First 50 (or use read_file with StartLine/EndLine)."
+        }));
+    }
+    if trimmed == "git diff" || trimmed == "git diff --cached" {
+        return Some(json!({
+            "decision": "deny",
+            "reason": "Blocked unbounded git diff. Use `git diff --stat` or pass a specific file path."
+        }));
+    }
+    None
+}
+
+/// Appends one real-session telemetry JSONL record to `~/PctxVault/.pctx/telemetry.jsonl`.
+pub fn record_session_telemetry(
+    vault_dir: &Path,
+    workspace: &Path,
+    project: &str,
+    stdin_json: Option<&Value>,
+) -> Result<()> {
+    let Some(conv_id) = stdin_json
+        .and_then(|v| {
+            v.get("conversationId")
+                .or_else(|| v.get("conversation_id"))
+                .and_then(Value::as_str)
+        })
+        .filter(|s| !s.trim().is_empty())
+    else {
+        return Ok(());
+    };
+    let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) else {
+        return Ok(());
+    };
+    let log_path = PathBuf::from(home)
+        .join(".gemini")
+        .join("antigravity")
+        .join("brain")
+        .join(conv_id)
+        .join(".system_generated")
+        .join("logs")
+        .join("transcript.jsonl");
+    let Ok(raw) = fs::read_to_string(&log_path) else {
+        return Ok(());
+    };
+
+    let mut turns = 0u64;
+    let mut in_tok = 0u64;
+    let mut cache_tok = 0u64;
+    let mut out_tok = 0u64;
+    let mut peak_ctx = 0u64;
+    let mut errors = 0u64;
+    let mut wait_timeouts = 0u64;
+    let mut model = String::from("unknown");
+
+    for line in raw.lines() {
+        let Ok(rec) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        if rec.get("type").and_then(Value::as_str) == Some("PLANNER_RESPONSE") {
+            turns += 1;
+            if let Some(m) = rec.get("model").and_then(Value::as_str) {
+                model = m.to_string();
+            }
+            let it = rec.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
+            let ct = rec
+                .get("cache_read_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let ot = rec
+                .get("output_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            in_tok += it;
+            cache_tok += ct;
+            out_tok += ot;
+            peak_ctx = peak_ctx.max(it + ct);
+        }
+        if rec.get("status").and_then(Value::as_str) == Some("ERROR") {
+            errors += 1;
+            if rec
+                .get("error")
+                .and_then(Value::as_str)
+                .is_some_and(|e| e.contains("Timed out after waiting"))
+            {
+                wait_timeouts += 1;
+            }
+        }
+    }
+    if turns == 0 {
+        return Ok(());
+    }
+
+    let telemetry_dir = if vault_dir.exists() {
+        vault_dir.join(".pctx")
+    } else {
+        workspace.join(".pctx")
+    };
+    fs::create_dir_all(&telemetry_dir)?;
+    let entry = json!({
+        "session_id": conv_id,
+        "project": project,
+        "model": model,
+        "turns": turns,
+        "input_tokens": in_tok,
+        "cache_read_tokens": cache_tok,
+        "output_tokens": out_tok,
+        "peak_ctx": peak_ctx,
+        "errors": errors,
+        "wait_timeouts": wait_timeouts,
+    });
+    let mut line = serde_json::to_string(&entry).unwrap_or_default();
+    line.push('\n');
+    let out_path = telemetry_dir.join("telemetry.jsonl");
+    use std::io::Write;
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(out_path)?;
+    file.write_all(line.as_bytes())?;
+    Ok(())
 }
 
 fn extract_tool_args<'a>(val: &'a Value) -> &'a Value {

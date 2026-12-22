@@ -14,6 +14,8 @@ pub struct VaultFrontmatter {
     pub triggers: Vec<String>,
     #[serde(default)]
     pub tags: Vec<String>,
+    #[serde(default)]
+    pub projects: Vec<String>,
     pub status: Option<String>,
     pub priority: Option<i64>,
     pub updated_at: Option<String>,
@@ -122,6 +124,7 @@ fn infer_frontmatter(fallback_id: &str, rel_path: &str) -> VaultFrontmatter {
         description: None,
         triggers: Vec::new(),
         tags: Vec::new(),
+        projects: Vec::new(),
         status: Some("active".to_string()),
         priority: Some(3),
         updated_at: None,

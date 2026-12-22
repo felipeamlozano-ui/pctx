@@ -4,10 +4,12 @@ use std::path::{Path, PathBuf};
 use clap::{Parser, Subcommand};
 use serde_json::{json, Value};
 
+use std::io::Read;
 use pctx::brain::hook::{
-    evaluate_read_guard, read_stdin_json_if_piped, resolve_workspace, run_checkpoint, run_index,
-    run_post_edit, run_session_start_hook_with_vault,
+    evaluate_browser_guard, evaluate_cmd_guard, evaluate_read_guard, read_stdin_json_if_piped,
+    resolve_workspace, run_checkpoint, run_index, run_post_edit, run_session_start_hook_with_vault,
 };
+use pctx::core::packer::log_fold::LogEntropyFolder;
 use pctx::brain::store::{format_recall_compact, BrainStore, RecallKind};
 use pctx::context::{
     compile_workspace_handoff, expand_file, load_profile, prepare, record_session_turn,
@@ -15,8 +17,8 @@ use pctx::context::{
 use pctx::core::math::TurnTelemetry;
 use pctx::mcp::{run_stdio_server_with_profile, McpProfile};
 use pctx::types::Ctx;
-use pctx::vault::ops::{append_checkpoint_atomic, brief_for_role, recall_vault};
-use pctx::vault::{resolve_project, resolve_vault_dir};
+use pctx::vault::ops::{append_checkpoint_atomic, brief_for_role_with_graphify, recall_vault};
+use pctx::vault::{resolve_project, resolve_project_graphify, resolve_vault_dir};
 use pctx::vault::sync::sync_vault;
 use pctx::web::serve_panel;
 
@@ -116,6 +118,16 @@ enum Command {
         #[arg(long)]
         vault: Option<PathBuf>,
     },
+    FoldLog {
+        #[arg(long, default_value_t = 40)]
+        max_lines: usize,
+        #[arg(long)]
+        passed: bool,
+    },
+    Report {
+        #[arg(long)]
+        vault: Option<PathBuf>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -156,6 +168,11 @@ enum HookCommand {
         #[arg(long, default_value_t = 400)]
         cap: usize,
     },
+    BrowserGuard {
+        #[arg(long, default_value_t = 4096)]
+        max_script_bytes: usize,
+    },
+    CmdGuard,
 }
 
 fn main() {
@@ -249,11 +266,20 @@ fn main() {
         } => {
             let vdir = resolve_vault_dir(vault.as_deref());
             let proj = resolve_project(&vdir, &cli.workspace, project.as_deref());
+            let graphify = resolve_project_graphify(&vdir, &proj);
             let store = BrainStore::open_readonly(&cli.workspace).expect("open brain.db");
-            let out = brief_for_role(store.conn(), &proj, &role, budget).unwrap_or_else(|_| {
+            let out = brief_for_role_with_graphify(
+                store.conn(),
+                &proj,
+                &role,
+                budget,
+                graphify.as_ref(),
+            )
+            .unwrap_or_else(|_| {
                 let mut rw = BrainStore::open(&cli.workspace).expect("open brain.db");
                 let _ = sync_vault(rw.conn_mut(), &vdir);
-                brief_for_role(rw.conn(), &proj, &role, budget).expect("brief failed")
+                brief_for_role_with_graphify(rw.conn(), &proj, &role, budget, graphify.as_ref())
+                    .expect("brief failed")
             });
             println!("{out}");
         }
@@ -301,6 +327,67 @@ fn main() {
                 println!("{}", format_recall_compact(&res));
             }
         }
+        Command::FoldLog { max_lines, passed } => {
+            let mut input = String::new();
+            std::io::stdin().read_to_string(&mut input).unwrap_or(0);
+            let folded = if passed {
+                LogEntropyFolder::fold_build_log(0, &input, true)
+            } else {
+                LogEntropyFolder::fold_repetitive_lines(&input)
+            };
+            let lines: Vec<&str> = folded.lines().collect();
+            if lines.len() > max_lines {
+                let head = max_lines / 2;
+                let tail = max_lines - head;
+                println!("{}", lines[..head].join("\n"));
+                println!("[... omitted {} lines ...]", lines.len() - max_lines);
+                println!("{}", lines[lines.len() - tail..].join("\n"));
+            } else {
+                println!("{folded}");
+            }
+        }
+        Command::Report { vault } => {
+            let vdir = resolve_vault_dir(vault.as_deref());
+            let path = vdir.join(".pctx").join("telemetry.jsonl");
+            let Ok(raw) = fs::read_to_string(&path) else {
+                println!("No telemetry recorded yet at {}", path.display());
+                return;
+            };
+            let mut records: Vec<Value> = raw
+                .lines()
+                .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+                .collect();
+            let count = records.len();
+            if count == 0 {
+                println!("No telemetry records in {}", path.display());
+                return;
+            }
+            let sum_in: u64 = records.iter().map(|r| r["input_tokens"].as_u64().unwrap_or(0)).sum();
+            let sum_ca: u64 = records.iter().map(|r| r["cache_read_tokens"].as_u64().unwrap_or(0)).sum();
+            let sum_out: u64 = records.iter().map(|r| r["output_tokens"].as_u64().unwrap_or(0)).sum();
+            let sum_peak: u64 = records.iter().map(|r| r["peak_ctx"].as_u64().unwrap_or(0)).sum();
+            let hit = if sum_in + sum_ca > 0 {
+                (sum_ca as f64 / (sum_in + sum_ca) as f64) * 100.0
+            } else {
+                0.0
+            };
+            println!(
+                "pctx report | sessions={count} | avg_peak_ctx={} | cache_hit={hit:.1}% | out_total={sum_out}",
+                sum_peak / count as u64
+            );
+            records.sort_by_key(|r| std::cmp::Reverse(r["peak_ctx"].as_u64().unwrap_or(0)));
+            for r in records.iter().take(3) {
+                println!(
+                    "  - {} | {} | peak={} | out={} | errs={} | wait_to={}",
+                    r["session_id"].as_str().unwrap_or("?").chars().take(8).collect::<String>(),
+                    r["model"].as_str().unwrap_or("?"),
+                    r["peak_ctx"].as_u64().unwrap_or(0),
+                    r["output_tokens"].as_u64().unwrap_or(0),
+                    r["errors"].as_u64().unwrap_or(0),
+                    r["wait_timeouts"].as_u64().unwrap_or(0),
+                );
+            }
+        }
     }
 }
 
@@ -311,7 +398,7 @@ fn user_home() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
-fn merge_mcp_config(existing_raw: &str, bin_path: &Path, rules_path: &Path) -> String {
+fn merge_mcp_config(existing_raw: &str, bin_path: &Path, _rules_path: &Path) -> String {
     let mut root: Value = if existing_raw.trim().is_empty() {
         json!({})
     } else {
@@ -321,9 +408,7 @@ fn merge_mcp_config(existing_raw: &str, bin_path: &Path, rules_path: &Path) -> S
         root = json!({});
     }
     let obj = root.as_object_mut().expect("object");
-    let servers = obj
-        .entry("mcpServers")
-        .or_insert_with(|| json!({}));
+    let servers = obj.entry("mcpServers").or_insert_with(|| json!({}));
     if !servers.is_object() {
         *servers = json!({});
     }
@@ -332,10 +417,72 @@ fn merge_mcp_config(existing_raw: &str, bin_path: &Path, rules_path: &Path) -> S
         json!({
             "command": bin_path.display().to_string(),
             "args": [
-                "--rules",
-                rules_path.display().to_string(),
-                "serve-mcp"
+                "serve-mcp",
+                "--profile",
+                "minimal"
             ]
+        }),
+    );
+    serde_json::to_string_pretty(&root).unwrap_or_else(|_| "{}".to_string()) + "\n"
+}
+
+fn merge_hooks_config(existing_raw: &str, bin_path: &Path) -> String {
+    let mut root: Value = if existing_raw.trim().is_empty() {
+        json!({})
+    } else {
+        serde_json::from_str(existing_raw).unwrap_or_else(|_| json!({}))
+    };
+    if !root.is_object() {
+        root = json!({});
+    }
+    let bin = bin_path.display().to_string();
+    root.as_object_mut().expect("object").insert(
+        "pctx-brain".to_string(),
+        json!({
+            "SessionStart": [{
+                "type": "command",
+                "command": format!("{bin} hook session-start --budget 400 --sync-vault"),
+                "timeout": 5
+            }],
+            "PreToolUse": [
+                {
+                    "matcher": "read_file|view_file",
+                    "hooks": [{
+                        "type": "command",
+                        "command": format!("{bin} hook read-guard --cap 250"),
+                        "timeout": 5
+                    }]
+                },
+                {
+                    "matcher": "mcp_chrome_devtools_evaluate_script|mcp_chrome_devtools_wait_for|invoke_subagent",
+                    "hooks": [{
+                        "type": "command",
+                        "command": format!("{bin} hook browser-guard --max-script-bytes 4096"),
+                        "timeout": 5
+                    }]
+                },
+                {
+                    "matcher": "run_command",
+                    "hooks": [{
+                        "type": "command",
+                        "command": format!("{bin} hook cmd-guard"),
+                        "timeout": 5
+                    }]
+                }
+            ],
+            "PostToolUse": [{
+                "matcher": "edit_file|write_file|apply_edits|replace_file_content|multi_replace_file_content|write_to_file",
+                "hooks": [{
+                    "type": "command",
+                    "command": format!("{bin} hook post-edit"),
+                    "timeout": 5
+                }]
+            }],
+            "Stop": [{
+                "type": "command",
+                "command": format!("{bin} hook stop"),
+                "timeout": 5
+            }]
         }),
     );
     serde_json::to_string_pretty(&root).unwrap_or_else(|_| "{}".to_string()) + "\n"
@@ -343,17 +490,23 @@ fn merge_mcp_config(existing_raw: &str, bin_path: &Path, rules_path: &Path) -> S
 
 fn run_setup(rules_dir: &Path, auto_rule: bool) {
     let home = user_home();
-    let pctx_root = home.join(".pctx");
-    let bin_dir = pctx_root.join("bin");
-    let rules_dst = pctx_root.join("rules");
-    fs::create_dir_all(&bin_dir).expect("create ~/.pctx/bin");
+    let agy_cfg = home.join(".gemini").join("config");
+    let bin_dir = home.join(".gemini").join("bin");
+    let rules_dst = home.join(".pctx").join("rules");
+    fs::create_dir_all(&bin_dir).expect("create ~/.gemini/bin");
     fs::create_dir_all(&rules_dst).expect("create ~/.pctx/rules");
 
     let exe_name = if cfg!(windows) { "pctx.exe" } else { "pctx" };
     let bin_dst = bin_dir.join(exe_name);
     if let Ok(cur_exe) = std::env::current_exe() {
         if cur_exe != bin_dst {
-            let _ = fs::copy(&cur_exe, &bin_dst);
+            if fs::copy(&cur_exe, &bin_dst).is_err() && cfg!(windows) {
+                let bak = bin_dir.join(format!("{exe_name}.old"));
+                let _ = fs::remove_file(&bak);
+                if fs::rename(&bin_dst, &bak).is_ok() {
+                    let _ = fs::copy(&cur_exe, &bin_dst);
+                }
+            }
         }
     }
 
@@ -370,7 +523,6 @@ fn run_setup(rules_dir: &Path, auto_rule: bool) {
         }
     }
 
-    let agy_cfg = home.join(".gemini").join("config");
     let skill_dir = agy_cfg.join("skills").join("pctx");
     fs::create_dir_all(&skill_dir).expect("create skill dir");
     fs::write(skill_dir.join("SKILL.md"), EMBEDDED_SKILL).expect("write SKILL.md");
@@ -380,10 +532,15 @@ fn run_setup(rules_dir: &Path, auto_rule: bool) {
     let merged_mcp = merge_mcp_config(&existing_mcp, &bin_dst, &rules_dst);
     fs::write(&mcp_path, merged_mcp).expect("write mcp_config.json");
 
+    let hooks_path = agy_cfg.join("hooks.json");
+    let existing_hooks = fs::read_to_string(&hooks_path).unwrap_or_default();
+    let merged_hooks = merge_hooks_config(&existing_hooks, &bin_dst);
+    fs::write(&hooks_path, merged_hooks).expect("write hooks.json");
+
     if auto_rule {
         let gemini_md = agy_cfg.join("GEMINI.md");
         let existing = fs::read_to_string(&gemini_md).unwrap_or_default();
-        let block = "<!-- pctx:auto-start -->\nWhen exploring or modifying any repository on this machine, invoke the `pctx` workflow (`pctx_prepare` -> `pctx_expand` -> `pctx_restore`) before reading full files.\n<!-- pctx:auto-end -->\n";
+        let block = "<!-- pctx:auto-start -->\nUse `pctx` (`pctx_recall` / `pctx_board` / `pctx_handoff`), pass `Model=\"Gemini Helium (Low)\"` to browser/light workers, and respect `read-guard`/`browser-guard`/`cmd-guard` hints.\n<!-- pctx:auto-end -->\n";
         if !existing.contains("<!-- pctx:auto-start -->") {
             let updated = if existing.is_empty() {
                 block.to_string()
@@ -394,11 +551,12 @@ fn run_setup(rules_dir: &Path, auto_rule: bool) {
         }
     }
 
-    println!("pctx setup complete:");
+    println!("pctx v3 setup complete:");
     println!("  binary : {}", bin_dst.display());
     println!("  rules  : {}", rules_dst.display());
     println!("  skill  : {}", skill_dir.join("SKILL.md").display());
     println!("  mcp    : {}", mcp_path.display());
+    println!("  hooks  : {}", hooks_path.display());
     if auto_rule {
         println!("  rule   : {}", agy_cfg.join("GEMINI.md").display());
     }
@@ -458,6 +616,24 @@ fn run_hook_command(sub: HookCommand) {
             }
             println!("{{\"decision\":\"allow\"}}");
         }
+        HookCommand::BrowserGuard { max_script_bytes } => {
+            if let Some(val) = read_stdin_json_if_piped() {
+                if let Some(deny) = evaluate_browser_guard(&val, max_script_bytes) {
+                    println!("{}", serde_json::to_string(&deny).unwrap_or_else(|_| "{\"decision\":\"allow\"}".into()));
+                    return;
+                }
+            }
+            println!("{{\"decision\":\"allow\"}}");
+        }
+        HookCommand::CmdGuard => {
+            if let Some(val) = read_stdin_json_if_piped() {
+                if let Some(deny) = evaluate_cmd_guard(&val) {
+                    println!("{}", serde_json::to_string(&deny).unwrap_or_else(|_| "{\"decision\":\"allow\"}".into()));
+                    return;
+                }
+            }
+            println!("{{\"decision\":\"allow\"}}");
+        }
     }
 }
 
@@ -479,6 +655,17 @@ mod tests {
         );
         let v: Value = serde_json::from_str(&out).unwrap();
         assert!(v["mcpServers"]["context7"].is_object());
-        assert_eq!(v["mcpServers"]["pctx"]["args"][2], "serve-mcp");
+        assert_eq!(v["mcpServers"]["pctx"]["args"][0], "serve-mcp");
+        assert_eq!(v["mcpServers"]["pctx"]["args"][2], "minimal");
+    }
+
+    #[test]
+    fn merge_hooks_config_registers_v3_guards() {
+        let out = merge_hooks_config("{}", Path::new("C:\\bin\\pctx.exe"));
+        let v: Value = serde_json::from_str(&out).unwrap();
+        let pre = v["pctx-brain"]["PreToolUse"].as_array().unwrap();
+        assert_eq!(pre.len(), 3);
+        assert!(v["pctx-brain"]["SessionStart"].is_array());
+        assert!(v["pctx-brain"]["Stop"].is_array());
     }
 }

@@ -75,6 +75,16 @@ pub fn brief_for_role(
     role: &str,
     budget_tokens: usize,
 ) -> Result<String> {
+    brief_for_role_with_graphify(conn, project, role, budget_tokens, None)
+}
+
+pub fn brief_for_role_with_graphify(
+    conn: &Connection,
+    project: &str,
+    role: &str,
+    budget_tokens: usize,
+    graphify: Option<&crate::vault::GraphifyProjectBinding>,
+) -> Result<String> {
     let project = validate_project(project)?;
     let role = validate_role(role)?;
     let proj_scope = format!("project:{project}");
@@ -86,6 +96,14 @@ pub fn brief_for_role(
     lines.push(format!(
         "[pctx brief | project={project} | role={role} | scope=global,{proj_scope},{role_scope}]"
     ));
+
+    if let Some(g) = graphify {
+        let name = g.full_name.as_deref().unwrap_or(&project);
+        lines.push(format!(
+            "Graphify: repo={} ({name}) | grafo/callers/impact -> Graphify; local/edicao -> agy-fast",
+            g.repository_id
+        ));
+    }
 
     // 1. Role identity (brief.md)
     if let Ok(summary) = conn.query_row(
@@ -260,6 +278,17 @@ pub fn skill_match(
     k: usize,
     full: bool,
 ) -> Result<Vec<SkillMatchHit>> {
+    skill_match_for_project(conn, vault_dir, prompt, None, k, full)
+}
+
+pub fn skill_match_for_project(
+    conn: &Connection,
+    vault_dir: &Path,
+    prompt: &str,
+    project: Option<&str>,
+    k: usize,
+    full: bool,
+) -> Result<Vec<SkillMatchHit>> {
     let lim = k.clamp(1, 10);
     let mut hits: Vec<SkillMatchHit> = Vec::new();
     let mut seen_paths = std::collections::HashSet::new();
@@ -282,7 +311,7 @@ pub fn skill_match(
                  WHERE d.doc_type = 'skill'
                    AND (d.doc_id = ?1 OR d.doc_id = ?2
                         OR lower(COALESCE(json_extract(d.frontmatter_json, '$.name'), '')) = ?3)
-                 LIMIT 2",
+                 LIMIT 10",
             )
             .map_err(|e| PctxError::Config(format!("prepare exact skill_match: {e}")))?;
         let exact_rows = exact_stmt
@@ -296,6 +325,9 @@ pub fn skill_match(
             })
             .map_err(|e| PctxError::Config(format!("query exact skill_match: {e}")))?;
         for (doc_id, summary, doc_path, fm_json) in exact_rows.flatten() {
+            if !skill_allowed_for_project(&fm_json, project) {
+                continue;
+            }
             if seen_paths.insert(doc_path.clone()) {
                 let (title, triggers, assets_dir) = extract_skill_meta(&fm_json, &doc_id);
                 let body = if full {
@@ -337,8 +369,9 @@ pub fn skill_match(
                  LIMIT ?2",
             )
             .map_err(|e| PctxError::Config(format!("prepare skill_match: {e}")))?;
+        let sql_lim = ((lim * 8).max(24)) as i64;
         let rows = stmt
-            .query_map(params![fts_q, (lim * 2) as i64], |row| {
+            .query_map(params![fts_q, sql_lim], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
@@ -354,6 +387,9 @@ pub fn skill_match(
         for (skill_id, title, summary, triggers, doc_path, score, fm_json) in rows.flatten() {
             if hits.len() >= lim {
                 break;
+            }
+            if !skill_allowed_for_project(&fm_json, project) {
+                continue;
             }
             if seen_paths.insert(doc_path.clone()) {
                 let (_, _, assets_dir) = extract_skill_meta(&fm_json, &skill_id);
@@ -380,9 +416,28 @@ pub fn skill_match(
 }
 
 pub fn skill_get(conn: &Connection, vault_dir: &Path, id_or_name: &str) -> Result<SkillMatchHit> {
-    let hits = skill_match(conn, vault_dir, id_or_name, 1, true)?;
+    let hits = skill_match_for_project(conn, vault_dir, id_or_name, None, 1, true)?;
     hits.into_iter().next().ok_or_else(|| {
         PctxError::Config(format!("skill '{id_or_name}' not found in PctxVault"))
+    })
+}
+
+fn skill_allowed_for_project(fm_json: &str, project: Option<&str>) -> bool {
+    let Some(proj) = project.map(|p| p.trim().to_ascii_lowercase()).filter(|p| !p.is_empty()) else {
+        return true;
+    };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(fm_json) else {
+        return true;
+    };
+    let Some(arr) = v.get("projects").and_then(|x| x.as_array()) else {
+        return true;
+    };
+    if arr.is_empty() {
+        return true;
+    }
+    arr.iter().filter_map(|t| t.as_str()).any(|p| {
+        let low = p.trim().to_ascii_lowercase();
+        low == "global" || low == "*" || low == proj
     })
 }
 

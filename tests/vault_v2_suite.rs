@@ -4,10 +4,10 @@ use std::path::PathBuf;
 use pctx::brain::schema::init_schema;
 use pctx::brain::store::BrainStore;
 use pctx::vault::ops::{
-    append_checkpoint_atomic, board_for_role, brief_for_role, recall_vault, skill_get, skill_match,
-    update_task_atomic,
+    append_checkpoint_atomic, board_for_role, brief_for_role, brief_for_role_with_graphify,
+    recall_vault, skill_get, skill_match, skill_match_for_project, update_task_atomic,
 };
-use pctx::vault::resolve_project;
+use pctx::vault::{resolve_project, resolve_project_graphify};
 use pctx::vault::sync::sync_vault;
 use rusqlite::Connection;
 
@@ -32,7 +32,7 @@ fn setup_test_vault(dir: &std::path::Path) {
 
     fs::write(
         dir.join(".pctx/projects.json"),
-        r#"{"default":"_default","mappings":[{"pattern":"*TupiLingo*","project":"tupilingo"},{"pattern":"*RustCore*","project":"pctx"}]}"#,
+        r#"{"default":"_default","mappings":[{"pattern":"*TupiLingo*","project":"tupilingo"},{"pattern":"*RustCore*","project":"pctx"}],"graphify":{"tupilingo":{"repositoryId":"repo-tupi-123","fullName":"felipe/TupiLingo","defaultBranch":"main"}}}"#,
     )
     .unwrap();
 
@@ -87,7 +87,12 @@ fn setup_test_vault(dir: &std::path::Path) {
 
     fs::write(
         dir.join("02_skills/flutter-ui.md"),
-        "---\ntype: skill\nid: skill-flutter-ui\nscope: skill\nname: flutter-ui\ndescription: \"Build responsive Flutter widgets and Cupertino layouts\"\ntriggers: [flutter, widget, cupertino, dart]\nstatus: active\npriority: 2\n---\n# Flutter UI\nBody.\n",
+        "---\ntype: skill\nid: skill-flutter-ui\nscope: skill\nprojects: [tupilingo]\nname: flutter-ui\ndescription: \"Build responsive Flutter widgets and Cupertino layouts\"\ntriggers: [flutter, widget, cupertino, dart]\nstatus: active\npriority: 2\n---\n# Flutter UI\nBody.\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("02_skills/global-debug.md"),
+        "---\ntype: skill\nid: skill-global-debug\nscope: skill\nname: global-debug\ndescription: \"Systematic debugging workflow\"\ntriggers: [debug, widget, error]\nstatus: active\npriority: 2\n---\n# Global Debug\nBody.\n",
     )
     .unwrap();
 }
@@ -190,11 +195,11 @@ fn vault_sync_project_role_isolation_and_atomic_cas() {
 
     let mut store = BrainStore::open(&ws).unwrap();
     let s1 = sync_vault(store.conn_mut(), &vault).unwrap();
-    assert_eq!(s1.scanned, 10);
-    assert_eq!(s1.updated, 10);
+    assert_eq!(s1.scanned, 11);
+    assert_eq!(s1.updated, 11);
 
     let s2 = sync_vault(store.conn_mut(), &vault).unwrap();
-    assert_eq!(s2.skipped_fast_path, 10);
+    assert_eq!(s2.skipped_fast_path, 11);
     assert_eq!(s2.updated, 0);
 
     // Role isolation inside tupilingo
@@ -223,9 +228,56 @@ fn vault_sync_project_role_isolation_and_atomic_cas() {
     let global_recall = recall_vault(store.conn(), "GLOBAL_SHARED_RULE", "tupilingo", Some("frontend"), 5).unwrap();
     assert_eq!(global_recall.len(), 1);
 
-    // Skill matching
+    // Graphify project binding (exclusive to configured projects)
+    let tupi_g = resolve_project_graphify(&vault, "tupilingo");
+    assert_eq!(
+        tupi_g.as_ref().map(|g| g.repository_id.as_str()),
+        Some("repo-tupi-123")
+    );
+    assert!(resolve_project_graphify(&vault, "pctx").is_none());
+    assert!(resolve_project_graphify(&vault, "_default").is_none());
+
+    let fe_brief_g =
+        brief_for_role_with_graphify(store.conn(), "tupilingo", "frontend", 400, tupi_g.as_ref())
+            .unwrap();
+    assert!(fe_brief_g.contains("Graphify: repo=repo-tupi-123 (felipe/TupiLingo)"));
+    assert!(!fe_brief.contains("Graphify:"));
+
+    // Skill matching (unscoped vs project-scoped)
     let skills = skill_match(store.conn(), &vault, "need a flutter widget layout", 3, false).unwrap();
     assert_eq!(skills[0].skill_id, "skill-flutter-ui");
+    let tupi_skills = skill_match_for_project(
+        store.conn(),
+        &vault,
+        "need a flutter widget layout",
+        Some("tupilingo"),
+        3,
+        false,
+    )
+    .unwrap();
+    assert!(tupi_skills.iter().any(|s| s.skill_id == "skill-flutter-ui"));
+    let rr_skills = skill_match_for_project(
+        store.conn(),
+        &vault,
+        "need a flutter widget layout",
+        Some("ruin_runner"),
+        3,
+        false,
+    )
+    .unwrap();
+    assert!(!rr_skills.iter().any(|s| s.skill_id == "skill-flutter-ui"));
+    assert!(rr_skills.iter().any(|s| s.skill_id == "skill-global-debug"));
+    let default_skills = skill_match_for_project(
+        store.conn(),
+        &vault,
+        "flutter-ui",
+        Some("_default"),
+        3,
+        false,
+    )
+    .unwrap();
+    assert!(!default_skills.iter().any(|s| s.skill_id == "skill-flutter-ui"));
+    // skill_get remains unrestricted by project
     let exact = skill_get(store.conn(), &vault, "flutter-ui").unwrap();
     assert!(exact.body.as_deref().unwrap_or("").contains("Flutter UI"));
 
