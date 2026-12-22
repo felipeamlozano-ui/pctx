@@ -1,0 +1,34 @@
+name: Feature Request
+description: Propor nova otimização de tokens, guardrail, integração ou melhoria de CLI/MCP.
+title: "[feat]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problema ou oportunidade de economia
+      description: Qual desperdício de tokens, latência ou fluxo operacional isso resolve?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Solução proposta
+      description: Descreva o comportamento esperado (CLI, hook, MCP ou protocolo no Vault).
+    validations:
+      required: true
+
+  - type: textarea
+    id: impact
+    attributes:
+      label: Impacto estimado (tokens / latência / risco)
+      placeholder: "Ex.: -300 tok/turno | <10ms no hook | risco baixo de falso positivo"
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Alinhamento
+      options:
+        - label: Mantém o contrato JSON dos hooks (`allow`/`deny`) e isolamento de escopo do Vault
+        - label: Não adiciona subprocessos pesados no caminho quente de `SessionStart` / `PreToolUse`

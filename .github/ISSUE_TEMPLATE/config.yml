@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Documentação & Quickstart
+    url: https://github.com/felipeamlozano-ui/pctx#readme
+    about: Consulte a referência CLI, hooks v3 e instalação antes de abrir uma issue.
+  - name: Reportar vulnerabilidade de segurança
+    url: https://github.com/felipeamlozano-ui/pctx/security/advisories/new
+    about: Nunca abra issues públicas para falhas de segurança ou vazamento de segredos.

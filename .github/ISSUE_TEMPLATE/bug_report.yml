@@ -1,0 +1,61 @@
+name: Bug Report
+description: Reportar um erro, regressão de latência, bloqueio incorreto de guard ou falha de instalação.
+title: "[bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Obrigado por reportar um problema no `pctx`! **Remova qualquer token, chave de API, `.env` ou conteúdo privado antes de enviar.**
+
+  - type: dropdown
+    id: component
+    attributes:
+      label: Componente afetado
+      options:
+        - hook / read-guard
+        - hook / browser-guard
+        - hook / cmd-guard
+        - hook / session-start
+        - hook / stop / telemetria
+        - serve-mcp
+        - vault / sync / isolamento
+        - install.ps1 / install.sh / pctx setup
+        - fold-log / report
+        - scripts/audit_browser_session.py
+        - Outro
+    validations:
+      required: true
+
+  - type: input
+    id: env
+    attributes:
+      label: Ambiente
+      placeholder: "Windows 11 / PowerShell 5.1 | rustc 1.8x | pctx commit 9e83edd"
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: O que aconteceu?
+      description: Descreva o comportamento observado e o comportamento esperado.
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Passos para reproduzir
+      placeholder: |
+        1. Execute '...'
+        2. Passe o payload JSON '...'
+        3. Veja o erro '...'
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Saída / Logs relevantes (sanitizados)
+      render: shell
