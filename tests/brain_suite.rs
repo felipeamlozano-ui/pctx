@@ -320,6 +320,84 @@ fn browser_guard_blocks_large_scripts_and_heavy_models() {
         &json!({
             "toolCall": {
                 "name": "invoke_subagent",
+                "args": { "TypeName": "browser", "Model": "Gemini Helium (Medium)", "Prompt": "open colab" }
+            }
+        }),
+        4096,
+    )
+    .is_none());
+
+    // wait_for cap: 8 allowed, 9th denied
+    let wf_session = format!("wf_test_{}", std::process::id());
+    for i in 1..=8 {
+        assert!(
+            evaluate_browser_guard(
+                &json!({
+                    "conversationId": wf_session,
+                    "toolCall": {
+                        "name": "mcp_chrome_devtools_wait_for",
+                        "args": { "timeout": 5000 }
+                    }
+                }),
+                4096,
+            )
+            .is_none(),
+            "wait_for #{i} should be allowed"
+        );
+    }
+    let deny_wf9 = evaluate_browser_guard(
+        &json!({
+            "conversationId": wf_session,
+            "toolCall": {
+                "name": "mcp_chrome_devtools_wait_for",
+                "args": { "timeout": 5000 }
+            }
+        }),
+        4096,
+    )
+    .unwrap();
+    assert_eq!(deny_wf9["decision"], "deny");
+
+    // Circuit-breaker: 2 consecutive Chrome errors block subsequent calls
+    let cb_session = format!("cb_test_{}", std::process::id());
+    let cb_payload = json!({
+        "conversationId": cb_session,
+        "toolCall": {
+            "name": "mcp_chrome_devtools_evaluate_script",
+            "args": { "function": "() => 1" }
+        }
+    });
+    pctx::brain::hook::record_browser_tool_outcome(&cb_payload, Some("Could not connect to Chrome"));
+    assert!(evaluate_browser_guard(&cb_payload, 4096).is_none());
+    pctx::brain::hook::record_browser_tool_outcome(&cb_payload, Some("context deadline exceeded"));
+    let deny_cb = evaluate_browser_guard(&cb_payload, 4096).unwrap();
+    assert_eq!(deny_cb["decision"], "deny");
+
+    // Clean up temp hook state files
+    let _ = std::fs::remove_file(std::env::temp_dir().join(format!("pctx_hook_state_{wf_session}.json")));
+    let _ = std::fs::remove_file(std::env::temp_dir().join(format!("pctx_hook_state_{cb_session}.json")));
+
+    // agy-fast cwd guard
+    let deny_cwd = pctx::brain::hook::evaluate_agy_fast_cwd_guard(&json!({
+        "toolCall": {
+            "name": "mcp_agy-fast_fast_batch_search",
+            "args": { "queries": [] }
+        }
+    }))
+    .unwrap();
+    assert_eq!(deny_cwd["decision"], "deny");
+    assert!(pctx::brain::hook::evaluate_agy_fast_cwd_guard(&json!({
+        "toolCall": {
+            "name": "mcp_agy-fast_fast_batch_search",
+            "args": { "cwd": "C:/repo", "queries": [] }
+        }
+    }))
+    .is_none());
+
+    assert!(evaluate_browser_guard(
+        &json!({
+            "toolCall": {
+                "name": "invoke_subagent",
                 "args": {
                     "TypeName": "browser",
                     "Model": "inherit",
@@ -457,4 +535,49 @@ fn minimal_mcp_schema_is_under_1500_tokens() {
         tokens < 1500,
         "minimal MCP schema too large: {tokens} tokens"
     );
+}
+
+#[test]
+fn edit_file_retry_guard_and_case_insensitive_override() {
+    // [ALLOW-HEAVY-MODEL] uppercase must override browser model block
+    assert!(evaluate_browser_guard(
+        &json!({
+            "toolCall": {
+                "name": "invoke_subagent",
+                "args": {
+                    "TypeName": "browser",
+                    "Model": "gemini-4-neon-high",
+                    "Prompt": "need vision [ALLOW-HEAVY-MODEL]"
+                }
+            }
+        }),
+        4096,
+    )
+    .is_none());
+
+    // edit_file retry guard triggers on 2nd consecutive target content not found on same file
+    let sid = format!("edit_retry_{}", std::process::id());
+    let payload = json!({
+        "conversationId": sid,
+        "toolCall": { "name": "edit_file", "args": { "Path": "src/main.rs" } }
+    });
+    assert!(pctx::brain::hook::record_edit_file_outcome(
+        &payload,
+        Some("src/main.rs"),
+        Some("target content not found in file"),
+    )
+    .is_none());
+    let hint = pctx::brain::hook::record_edit_file_outcome(
+        &payload,
+        Some("src/main.rs"),
+        Some("target content not found in file"),
+    )
+    .unwrap();
+    assert!(hint["additionalContext"]
+        .as_str()
+        .unwrap()
+        .contains("apply_edits"));
+    // Reset on success
+    assert!(pctx::brain::hook::record_edit_file_outcome(&payload, Some("src/main.rs"), None).is_none());
+    let _ = std::fs::remove_file(std::env::temp_dir().join(format!("pctx_hook_state_{sid}.json")));
 }

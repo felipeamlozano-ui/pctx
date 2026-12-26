@@ -350,12 +350,12 @@ pub fn evaluate_read_guard(stdin_json: &Value, cap: usize) -> Option<Value> {
     let skeleton_hint = build_compact_ast_hint(path, &bytes, 600);
     let reason = if skeleton_hint.is_empty() {
         format!(
-            "Blocked blind read of {} ({} lines > {} cap). Pass StartLine/EndLine (<=200 lines) or use pctx_recall / quick_outline first.",
+            "Blocked blind read of {} ({} lines > {} cap). Use agy-fast batch_search, quick_outline ou read_file(StartLine,EndLine<=200).",
             path_str, line_count, cap
         )
     } else {
         format!(
-            "Blocked blind read of {} ({} lines > {} cap). Pass StartLine/EndLine (<=200 lines). Outline: {}",
+            "Blocked blind read of {} ({} lines > {} cap). Use agy-fast batch_search, quick_outline ou read_file(StartLine,EndLine<=200). Outline: {}",
             path_str, line_count, cap, skeleton_hint
         )
     };
@@ -442,9 +442,157 @@ pub fn compact_git_snapshot(workspace: &Path) -> String {
     }
 }
 
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+struct HookSessionState {
+    wait_for_count: u64,
+    consecutive_browser_errors: u64,
+    consecutive_edit_not_found: u64,
+    last_edit_file: Option<String>,
+}
+
+fn hook_state_path(stdin_json: &Value) -> Option<PathBuf> {
+    let conv_id = stdin_json
+        .get("conversationId")
+        .or_else(|| stdin_json.get("conversation_id"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())?;
+    let safe_id: String = conv_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    if safe_id.is_empty() {
+        return None;
+    }
+    Some(std::env::temp_dir().join(format!("pctx_hook_state_{safe_id}.json")))
+}
+
+fn load_hook_state(stdin_json: &Value) -> HookSessionState {
+    hook_state_path(stdin_json)
+        .and_then(|p| fs::read_to_string(p).ok())
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+fn save_hook_state(stdin_json: &Value, state: &HookSessionState) {
+    if let Some(p) = hook_state_path(stdin_json) {
+        if let Ok(json_s) = serde_json::to_string(state) {
+            let _ = fs::write(p, json_s);
+        }
+    }
+}
+
+pub fn record_browser_tool_outcome(stdin_json: &Value, err_msg: Option<&str>) {
+    let mut state = load_hook_state(stdin_json);
+    if let Some(msg) = err_msg {
+        let lower = msg.to_ascii_lowercase();
+        let is_chrome_err = lower.contains("could not connect to chrome")
+            || lower.contains("context deadline exceeded")
+            || lower.contains("missing property 'pageid'");
+        if is_chrome_err {
+            state.consecutive_browser_errors = state.consecutive_browser_errors.saturating_add(1);
+        } else {
+            state.consecutive_browser_errors = 0;
+        }
+    } else {
+        state.consecutive_browser_errors = 0;
+    }
+    save_hook_state(stdin_json, &state);
+}
+
+pub fn extract_hook_error_message(stdin_json: &Value) -> Option<String> {
+    if let Some(e) = stdin_json.get("error").and_then(Value::as_str) {
+        if !e.trim().is_empty() {
+            return Some(e.to_string());
+        }
+    }
+    for container_key in ["toolResponse", "tool_response", "response", "result"] {
+        if let Some(container) = stdin_json.get(container_key) {
+            if let Some(e) = container.get("error").and_then(Value::as_str) {
+                if !e.trim().is_empty() {
+                    return Some(e.to_string());
+                }
+            }
+            if let Some(content) = container.get("content").and_then(Value::as_str) {
+                let lower = content.to_ascii_lowercase();
+                if lower.contains("could not connect to chrome")
+                    || lower.contains("context deadline exceeded")
+                    || lower.contains("missing property 'pageid'")
+                    || lower.contains("target content not found")
+                {
+                    return Some(content.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn record_edit_file_outcome(
+    stdin_json: &Value,
+    file_path: Option<&str>,
+    err_msg: Option<&str>,
+) -> Option<Value> {
+    let mut state = load_hook_state(stdin_json);
+    let target_file = file_path.map(|s| s.to_string());
+    let is_not_found = err_msg
+        .map(|m| m.to_ascii_lowercase().contains("target content not found"))
+        .unwrap_or(false);
+    if is_not_found {
+        if state.last_edit_file == target_file && target_file.is_some() {
+            state.consecutive_edit_not_found = state.consecutive_edit_not_found.saturating_add(1);
+        } else {
+            state.last_edit_file = target_file;
+            state.consecutive_edit_not_found = 1;
+        }
+        save_hook_state(stdin_json, &state);
+        if state.consecutive_edit_not_found >= 2 {
+            return Some(json!({
+                "additionalContext": format!(
+                    "edit_file failed {}x consecutively (target content not found). Re-read only the exact line window with read_file(StartLine, EndLine) or use apply_edits without line bounds.",
+                    state.consecutive_edit_not_found
+                )
+            }));
+        }
+    } else if state.consecutive_edit_not_found > 0 {
+        state.consecutive_edit_not_found = 0;
+        state.last_edit_file = None;
+        save_hook_state(stdin_json, &state);
+    }
+    None
+}
+
+pub fn evaluate_agy_fast_cwd_guard(stdin_json: &Value) -> Option<Value> {
+    let tool_name = stdin_json
+        .get("toolCall")
+        .and_then(|tc| tc.get("name"))
+        .or_else(|| stdin_json.get("tool_name"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if !matches!(
+        tool_name,
+        "mcp_agy-fast_fast_batch_search"
+            | "mcp_agy-fast_fast_apply_edits"
+            | "mcp_agy-fast_fast_run_checks"
+    ) {
+        return None;
+    }
+    let input = extract_tool_args(stdin_json);
+    let has_cwd = input
+        .get("cwd")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+    if !has_cwd {
+        return Some(json!({
+            "decision": "deny",
+            "reason": format!("Blocked {tool_name} without 'cwd'. Pass the absolute workspace path in 'cwd'.")
+        }));
+    }
+    None
+}
+
 /// Evaluates a PreToolUse payload for `mcp_chrome_devtools_evaluate_script`,
 /// `mcp_chrome_devtools_wait_for`, or `invoke_subagent` (browser) to prevent
-/// double-emitted large scripts, polling timeouts, and heavy models.
+/// double-emitted large scripts, polling timeouts, error loops, and heavy models.
 pub fn evaluate_browser_guard(stdin_json: &Value, max_script_bytes: usize) -> Option<Value> {
     let tool_name = stdin_json
         .get("toolCall")
@@ -453,6 +601,20 @@ pub fn evaluate_browser_guard(stdin_json: &Value, max_script_bytes: usize) -> Op
         .and_then(Value::as_str)
         .unwrap_or("");
     let input = extract_tool_args(stdin_json);
+    let is_browser_tool = tool_name.starts_with("mcp_chrome_devtools_");
+
+    if is_browser_tool {
+        let state = load_hook_state(stdin_json);
+        if state.consecutive_browser_errors >= 2 {
+            return Some(json!({
+                "decision": "deny",
+                "reason": format!(
+                    "Browser circuit-breaker open ({} consecutive Chrome/timeout errors). Stop browser calls and recover/restart Chrome or start a new session.",
+                    state.consecutive_browser_errors
+                )
+            }));
+        }
+    }
 
     if tool_name == "mcp_chrome_devtools_evaluate_script" {
         if let Some(script) = input.get("function").and_then(Value::as_str) {
@@ -484,6 +646,20 @@ pub fn evaluate_browser_guard(stdin_json: &Value, max_script_bytes: usize) -> Op
                 )
             }));
         }
+        if hook_state_path(stdin_json).is_some() {
+            let mut state = load_hook_state(stdin_json);
+            state.wait_for_count = state.wait_for_count.saturating_add(1);
+            save_hook_state(stdin_json, &state);
+            if state.wait_for_count > 8 {
+                return Some(json!({
+                    "decision": "deny",
+                    "reason": format!(
+                        "Blocked wait_for call #{} (max 8 per session). Return status='running' and poll outside the browser.",
+                        state.wait_for_count
+                    )
+                }));
+            }
+        }
         return None;
     }
 
@@ -499,7 +675,7 @@ pub fn evaluate_browser_guard(stdin_json: &Value, max_script_bytes: usize) -> Op
                 .or_else(|| input.get("prompt"))
                 .and_then(Value::as_str)
                 .unwrap_or("");
-            if prompt.contains("[allow-heavy-model]") {
+            if prompt.to_ascii_lowercase().contains("[allow-heavy-model]") {
                 return None;
             }
             let model = input
@@ -507,11 +683,15 @@ pub fn evaluate_browser_guard(stdin_json: &Value, max_script_bytes: usize) -> Op
                 .or_else(|| input.get("model"))
                 .and_then(Value::as_str)
                 .unwrap_or("inherit");
-            if !matches!(model, "Gemini Helium (Low)" | "flash_lite") {
+            let allowed = matches!(
+                model,
+                "Gemini Helium (Low)" | "Gemini Helium (Medium)" | "flash_lite" | "low" | "medium"
+            );
+            if !allowed {
                 return Some(json!({
                     "decision": "deny",
                     "reason": format!(
-                        "Blocked invoke_subagent(browser) with Model='{model}'. Pass Model='Gemini Helium (Low)' (or 'flash_lite') — note that generic 'flash' resolves to hydrogen-tiered-high. Use [allow-heavy-model] in Prompt for explicit override."
+                        "Blocked invoke_subagent(browser) with Model='{model}'. Pass Model='Gemini Helium (Low)', 'Gemini Helium (Medium)', or 'flash_lite' — generic 'flash' resolves to tiered-high. Use [allow-heavy-model] in Prompt for explicit override."
                     )
                 }));
             }

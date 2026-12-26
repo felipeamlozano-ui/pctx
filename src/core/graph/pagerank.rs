@@ -7,6 +7,7 @@ use petgraph::visit::EdgeRef;
 use crate::core::ports::{EdgeKind, GraphEdge, GraphNode, GraphQueryResult};
 
 use super::extractor::FileGraphData;
+use super::resolver::{resolve_workspace_edges, ResolvedEdge};
 
 pub fn build_and_rank(
     files: &HashMap<String, FileGraphData>,
@@ -27,55 +28,20 @@ pub fn build_and_rank(
         path_to_idx.insert((*p).clone(), idx);
     }
 
-    // Map defined symbol name -> defining file paths.
-    let mut sym_owners: HashMap<&str, Vec<&str>> = HashMap::new();
-    for (p, data) in files {
-        for def in &data.definitions {
-            sym_owners.entry(def.name.as_str()).or_default().push(p.as_str());
-        }
-    }
-
-    // Build directed dependency edges (Imports & References/Calls).
+    // Build directed dependency edges using Mini-LSP resolver.
+    let resolved_edges = resolve_workspace_edges(files);
     let mut seen_edges: HashSet<(NodeIndex, NodeIndex, EdgeKind)> = HashSet::new();
-    for (src_path, data) in files {
-        let Some(&src_idx) = path_to_idx.get(src_path) else {
+    for re in &resolved_edges {
+        if re.from_path == re.to_path {
+            continue;
+        }
+        let (Some(&src_idx), Some(&dst_idx)) =
+            (path_to_idx.get(&re.from_path), path_to_idx.get(&re.to_path))
+        else {
             continue;
         };
-
-        // Import-based edges (match stem or module segment).
-        for imp in &data.imports {
-            let imp_lower = imp.to_ascii_lowercase();
-            for (dst_path, &dst_idx) in &path_to_idx {
-                if dst_idx == src_idx {
-                    continue;
-                }
-                let stem = std::path::Path::new(dst_path)
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
-                if stem.len() >= 3 && stem != "mod" && stem != "index" && imp_lower.contains(&stem) {
-                    if seen_edges.insert((src_idx, dst_idx, EdgeKind::Imports)) {
-                        graph.add_edge(src_idx, dst_idx, EdgeKind::Imports);
-                    }
-                }
-            }
-        }
-
-        // Symbol-reference edges.
-        for r in &data.references {
-            if let Some(owners) = sym_owners.get(r.as_str()) {
-                for &dst_path in owners {
-                    if dst_path == src_path {
-                        continue;
-                    }
-                    if let Some(&dst_idx) = path_to_idx.get(dst_path) {
-                        if seen_edges.insert((src_idx, dst_idx, EdgeKind::References)) {
-                            graph.add_edge(src_idx, dst_idx, EdgeKind::References);
-                        }
-                    }
-                }
-            }
+        if seen_edges.insert((src_idx, dst_idx, re.kind)) {
+            graph.add_edge(src_idx, dst_idx, re.kind);
         }
     }
 
@@ -183,6 +149,97 @@ pub fn build_and_rank(
         files_indexed,
         reparsed_files,
     }
+}
+
+pub fn find_callers(edges: &[ResolvedEdge], target: &str) -> Vec<ResolvedEdge> {
+    let t = target.trim().to_ascii_lowercase();
+    edges
+        .iter()
+        .filter(|e| {
+            e.kind == EdgeKind::Calls
+                && (e.to_path.to_ascii_lowercase().contains(&t)
+                    || e.to_symbol
+                        .as_deref()
+                        .is_some_and(|s| s.to_ascii_lowercase().contains(&t)))
+        })
+        .cloned()
+        .collect()
+}
+
+pub fn find_callees(edges: &[ResolvedEdge], source: &str) -> Vec<ResolvedEdge> {
+    let s = source.trim().to_ascii_lowercase();
+    edges
+        .iter()
+        .filter(|e| {
+            e.kind == EdgeKind::Calls
+                && (e.from_path.to_ascii_lowercase().contains(&s)
+                    || e.from_symbol
+                        .as_deref()
+                        .is_some_and(|sym| sym.to_ascii_lowercase().contains(&s)))
+        })
+        .cloned()
+        .collect()
+}
+
+pub fn find_impact(edges: &[ResolvedEdge], seed: &str, max_depth: usize) -> Vec<String> {
+    let s = seed.trim().to_ascii_lowercase();
+    let mut visited: HashSet<String> = HashSet::new();
+    let mut queue: VecDeque<(String, usize)> = VecDeque::new();
+
+    for e in edges {
+        let hit = e.to_path.to_ascii_lowercase().contains(&s)
+            || e.to_symbol
+                .as_deref()
+                .is_some_and(|sym| sym.to_ascii_lowercase().contains(&s));
+        if hit && visited.insert(e.to_path.clone()) {
+            queue.push_back((e.to_path.clone(), 0));
+        }
+    }
+
+    while let Some((curr, d)) = queue.pop_front() {
+        if d >= max_depth {
+            continue;
+        }
+        for e in edges {
+            if e.to_path == curr && visited.insert(e.from_path.clone()) {
+                queue.push_back((e.from_path.clone(), d + 1));
+            }
+        }
+    }
+
+    let mut out: Vec<String> = visited.into_iter().collect();
+    out.sort();
+    out
+}
+
+pub fn find_tests_for(
+    edges: &[ResolvedEdge],
+    files: &HashMap<String, FileGraphData>,
+    target: &str,
+) -> Vec<String> {
+    let impacted = find_impact(edges, target, 3);
+    let is_test_path = |p: &str| {
+        let low = p.to_ascii_lowercase();
+        low.contains("test") || low.contains("spec")
+    };
+    let mut tests: Vec<String> = impacted
+        .into_iter()
+        .filter(|p| is_test_path(p))
+        .collect();
+
+    if tests.is_empty() {
+        let t = target.trim().to_ascii_lowercase();
+        for p in files.keys() {
+            let low = p.to_ascii_lowercase();
+            if is_test_path(p) && low.contains(&t) {
+                tests.push(p.clone());
+            }
+        }
+    }
+
+    tests.sort();
+    tests.dedup();
+    tests
 }
 
 fn resolve_seed_nodes(

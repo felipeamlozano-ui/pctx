@@ -1,5 +1,6 @@
 pub mod hook;
 pub mod indexer;
+pub mod quota;
 pub mod schema;
 pub mod store;
 pub mod tokens;

@@ -151,3 +151,42 @@ fn mem_02_bm25_search_and_ttl() {
     assert_eq!(active.len(), 1);
     assert_eq!(active[0].key, "db_pool");
 }
+
+#[test]
+fn cg_04_sqlite_v4_persists_and_queries_callers_impact() {
+    let ws = TempWs::new("cg04");
+    ws.write("src/lib_a.rs", "pub fn core_helper() -> i32 { 42 }\n");
+    ws.write(
+        "src/caller_b.rs",
+        "use crate::lib_a::core_helper;\npub fn run_b() -> i32 { core_helper() }\n",
+    );
+    ws.write(
+        "src/caller_b_test.rs",
+        "use crate::caller_b::run_b;\npub fn test_run_b() { let _ = run_b(); }\n",
+    );
+
+    let res = query_workspace_graph(&ws.dir, &["core_helper".to_string()], 2, 4096).expect("graph");
+    assert_eq!(res.files_indexed, 3);
+
+    let db_path = ws.dir.join(".pctx").join("brain.db");
+    assert!(db_path.exists(), "expected persistent brain.db to be created");
+
+    let conn = rusqlite::Connection::open(&db_path).expect("open brain.db");
+    let loaded = pctx::core::graph::store::load_all_file_graphs(&conn).expect("load graphs");
+    assert_eq!(loaded.len(), 3);
+
+    let callers = pctx::core::graph::store::query_callers(&conn, "core_helper", 10).expect("callers");
+    assert!(!callers.is_empty(), "expected persisted caller edge for core_helper");
+
+    let impact = pctx::core::graph::store::query_impact(
+        &conn,
+        &["src/lib_a.rs".to_string()],
+        2,
+        10,
+    )
+    .expect("impact");
+    assert!(
+        impact.iter().any(|e| e.from_path.contains("caller_b.rs")),
+        "expected caller_b.rs in impact of lib_a.rs, got {impact:?}"
+    );
+}

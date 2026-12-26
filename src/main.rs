@@ -128,6 +128,12 @@ enum Command {
         #[arg(long)]
         vault: Option<PathBuf>,
     },
+    Quota {
+        #[arg(long, default_value_t = 21)]
+        last: usize,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -172,6 +178,8 @@ enum HookCommand {
         #[arg(long, default_value_t = 4096)]
         max_script_bytes: usize,
     },
+    PostBrowser,
+    CwdGuard,
     CmdGuard,
 }
 
@@ -388,6 +396,12 @@ fn main() {
                 );
             }
         }
+        Command::Quota { last, json } => {
+            if let Err(e) = pctx::brain::quota::run_quota_audit(last, json) {
+                eprintln!("pctx quota error: {e}");
+                std::process::exit(1);
+            }
+        }
     }
 }
 
@@ -454,10 +468,18 @@ fn merge_hooks_config(existing_raw: &str, bin_path: &Path) -> String {
                     }]
                 },
                 {
-                    "matcher": "mcp_chrome_devtools_evaluate_script|mcp_chrome_devtools_wait_for|invoke_subagent",
+                    "matcher": "mcp_chrome_devtools_.*|webview_browser|invoke_subagent",
                     "hooks": [{
                         "type": "command",
                         "command": format!("{bin} hook browser-guard --max-script-bytes 4096"),
+                        "timeout": 5
+                    }]
+                },
+                {
+                    "matcher": "mcp_agy-fast_fast_batch_search|mcp_agy-fast_fast_apply_edits|mcp_agy-fast_fast_run_checks",
+                    "hooks": [{
+                        "type": "command",
+                        "command": format!("{bin} hook cwd-guard"),
                         "timeout": 5
                     }]
                 },
@@ -470,14 +492,24 @@ fn merge_hooks_config(existing_raw: &str, bin_path: &Path) -> String {
                     }]
                 }
             ],
-            "PostToolUse": [{
-                "matcher": "edit_file|write_file|apply_edits|replace_file_content|multi_replace_file_content|write_to_file",
-                "hooks": [{
-                    "type": "command",
-                    "command": format!("{bin} hook post-edit"),
-                    "timeout": 5
-                }]
-            }],
+            "PostToolUse": [
+                {
+                    "matcher": "edit_file|write_file|apply_edits|replace_file_content|multi_replace_file_content|write_to_file",
+                    "hooks": [{
+                        "type": "command",
+                        "command": format!("{bin} hook post-edit"),
+                        "timeout": 5
+                    }]
+                },
+                {
+                    "matcher": "mcp_chrome_devtools_.*|webview_browser",
+                    "hooks": [{
+                        "type": "command",
+                        "command": format!("{bin} hook post-browser"),
+                        "timeout": 5
+                    }]
+                }
+            ],
             "Stop": [{
                 "type": "command",
                 "command": format!("{bin} hook stop"),
@@ -593,6 +625,25 @@ fn run_hook_command(sub: HookCommand) {
             };
             let ws = resolve_workspace(workspace.as_deref(), stdin_json.as_ref());
             let _ = run_post_edit(&ws, file.as_deref(), stdin_json.as_ref());
+            if let Some(ref val) = stdin_json {
+                let err = pctx::brain::hook::extract_hook_error_message(val);
+                let fp = file
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().to_string())
+                    .or_else(|| {
+                        val.get("toolCall")
+                            .and_then(|tc| tc.get("args"))
+                            .and_then(|a| a.get("Path").or_else(|| a.get("path")))
+                            .and_then(|s| s.as_str())
+                            .map(|s| s.to_string())
+                    });
+                if let Some(hint) =
+                    pctx::brain::hook::record_edit_file_outcome(val, fp.as_deref(), err.as_deref())
+                {
+                    println!("{}", serde_json::to_string(&hint).unwrap_or_else(|_| "{}".into()));
+                    return;
+                }
+            }
             println!("{{}}");
         }
         HookCommand::Checkpoint { workspace, keep } => {
@@ -619,6 +670,22 @@ fn run_hook_command(sub: HookCommand) {
         HookCommand::BrowserGuard { max_script_bytes } => {
             if let Some(val) = read_stdin_json_if_piped() {
                 if let Some(deny) = evaluate_browser_guard(&val, max_script_bytes) {
+                    println!("{}", serde_json::to_string(&deny).unwrap_or_else(|_| "{\"decision\":\"allow\"}".into()));
+                    return;
+                }
+            }
+            println!("{{\"decision\":\"allow\"}}");
+        }
+        HookCommand::PostBrowser => {
+            if let Some(val) = read_stdin_json_if_piped() {
+                let err = pctx::brain::hook::extract_hook_error_message(&val);
+                pctx::brain::hook::record_browser_tool_outcome(&val, err.as_deref());
+            }
+            println!("{{}}");
+        }
+        HookCommand::CwdGuard => {
+            if let Some(val) = read_stdin_json_if_piped() {
+                if let Some(deny) = pctx::brain::hook::evaluate_agy_fast_cwd_guard(&val) {
                     println!("{}", serde_json::to_string(&deny).unwrap_or_else(|_| "{\"decision\":\"allow\"}".into()));
                     return;
                 }
@@ -664,7 +731,9 @@ mod tests {
         let out = merge_hooks_config("{}", Path::new("C:\\bin\\pctx.exe"));
         let v: Value = serde_json::from_str(&out).unwrap();
         let pre = v["pctx-brain"]["PreToolUse"].as_array().unwrap();
-        assert_eq!(pre.len(), 3);
+        assert_eq!(pre.len(), 4);
+        let post = v["pctx-brain"]["PostToolUse"].as_array().unwrap();
+        assert_eq!(post.len(), 2);
         assert!(v["pctx-brain"]["SessionStart"].is_array());
         assert!(v["pctx-brain"]["Stop"].is_array());
     }

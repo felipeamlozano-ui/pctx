@@ -2,7 +2,7 @@ use rusqlite::Connection;
 
 use crate::types::{PctxError, Result};
 
-pub const SCHEMA_VERSION: i32 = 3;
+pub const SCHEMA_VERSION: i32 = 4;
 
 pub fn apply_readonly_pragmas(conn: &Connection) -> Result<()> {
     conn.execute_batch(
@@ -200,6 +200,69 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
             body,
             tokenize='unicode61 remove_diacritics 2'
         );
+
+        CREATE TABLE IF NOT EXISTS graph_files (
+            path TEXT PRIMARY KEY,
+            lang TEXT NOT NULL,
+            blake3_hash BLOB NOT NULL,
+            updated_at INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS graph_symbols (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            file_path TEXT NOT NULL REFERENCES graph_files(path) ON DELETE CASCADE,
+            name TEXT NOT NULL,
+            qualified_name TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            container TEXT,
+            visibility TEXT NOT NULL,
+            line INTEGER NOT NULL,
+            end_line INTEGER NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_graph_symbols_file_path ON graph_symbols(file_path);
+        CREATE INDEX IF NOT EXISTS idx_graph_symbols_name ON graph_symbols(name);
+        CREATE INDEX IF NOT EXISTS idx_graph_symbols_qualified_name ON graph_symbols(qualified_name);
+
+        CREATE TABLE IF NOT EXISTS graph_imports (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            file_path TEXT NOT NULL REFERENCES graph_files(path) ON DELETE CASCADE,
+            raw TEXT NOT NULL,
+            module_path TEXT NOT NULL,
+            imported_names_json TEXT NOT NULL,
+            alias TEXT,
+            line INTEGER NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_graph_imports_file_path ON graph_imports(file_path);
+
+        CREATE TABLE IF NOT EXISTS graph_calls (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            file_path TEXT NOT NULL REFERENCES graph_files(path) ON DELETE CASCADE,
+            callee TEXT NOT NULL,
+            receiver TEXT,
+            enclosing TEXT,
+            line INTEGER NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_graph_calls_file_path ON graph_calls(file_path);
+
+        CREATE TABLE IF NOT EXISTS graph_edges (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            from_path TEXT NOT NULL REFERENCES graph_files(path) ON DELETE CASCADE,
+            from_symbol TEXT,
+            to_path TEXT NOT NULL,
+            to_symbol TEXT,
+            kind TEXT NOT NULL,
+            confidence REAL NOT NULL,
+            line INTEGER NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_graph_edges_from_path ON graph_edges(from_path);
+        CREATE INDEX IF NOT EXISTS idx_graph_edges_to_path ON graph_edges(to_path);
+        CREATE INDEX IF NOT EXISTS idx_graph_edges_from_symbol ON graph_edges(from_symbol);
+        CREATE INDEX IF NOT EXISTS idx_graph_edges_to_symbol ON graph_edges(to_symbol);
+        CREATE INDEX IF NOT EXISTS idx_graph_edges_kind ON graph_edges(kind);
 
         COMMIT;
         "#,
