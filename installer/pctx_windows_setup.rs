@@ -1,4 +1,4 @@
-//! Self-contained Windows installer for pctx v3.1 (Mini-LSP + Quota + Guardrails).
+//! Self-contained Windows installer for pctx v3.2 (Hardened Guardrails + Quota + Mini-LSP).
 //! Embeds `target/release/pctx.exe`, isolates the Obsidian vault structure,
 //! checks environment prerequisites, installs the binary atomically, and runs
 //! `pctx setup` + initial vault sync.
@@ -18,7 +18,7 @@ scope: global
 status: active
 priority: 1
 ---
-# Regras Globais Consolidadas (`pctx` v3.1)
+# Regras Globais Consolidadas (`pctx` v3.2)
 
 1. **Comunicação & Shell:** respostas concisas. No Windows, usar PowerShell 5.1 (`;`, nunca `&&`/`||`).
 2. **Leitura econômica:** localizar antes de ler (`batch_search` / `quick_outline`); `read_file(StartLine, EndLine)` <= 200 linhas.
@@ -142,7 +142,7 @@ fn main() {
     while i < args.len() {
         match args[i].as_str() {
             "--help" | "-h" => {
-                println!("pctx-windows-setup.exe — Instalador auto-contido do pctx v3.1");
+                println!("pctx-windows-setup.exe — Instalador universal auto-contido do pctx v3.2");
                 println!("Uso:");
                 println!("  pctx-windows-setup.exe [--bin-dir <DIR>] [--vault-dir <DIR>] [--no-auto-rule] [--quiet]");
                 return;
@@ -173,7 +173,7 @@ fn main() {
     };
 
     log("====================================================");
-    log("  pctx v3.1 — Instalador Windows (Mini-LSP + Quota) ");
+    log("  pctx v3.2 — Instalador Universal Windows          ");
     log("====================================================");
 
     // 1. Check prerequisites
@@ -207,7 +207,7 @@ fn main() {
         PAYLOAD_PCTX_EXE.len() as f64 / (1024.0 * 1024.0)
     ));
 
-    // 4. Configure MCP, hooks v3.1, skill & initial vault sync
+    // 4. Configure MCP, hooks v3.2, skill & initial vault sync
     let mut setup_cmd = Command::new(&bin_dst);
     setup_cmd.arg("setup");
     if auto_rule {
@@ -215,7 +215,7 @@ fn main() {
     }
     let status = setup_cmd.status();
     match status {
-        Ok(s) if s.success() => log("[4/4] MCP minimal + hooks v3.1 + skill configurados."),
+        Ok(s) if s.success() => log("[4/4] MCP minimal + hooks v3.2 + skill configurados."),
         Ok(s) => {
             eprintln!("Aviso: `pctx setup` retornou status {s}");
             std::process::exit(1);

@@ -310,26 +310,300 @@ pub fn run_checkpoint(
     Ok(id)
 }
 
-/// Evaluates a PreToolUse `read_file` / `view_file` payload and returns Antigravity
-/// `{"decision": "deny", "reason": "..."}` if a blind dump exceeds `cap` lines,
-/// or `{"decision": "allow"}` otherwise.
-pub fn evaluate_read_guard(stdin_json: &Value, cap: usize) -> Option<Value> {
-    let input = extract_tool_args(stdin_json);
+fn is_sensitive_basename(raw_base: &str) -> bool {
+    // Strip Windows Alternate Data Stream suffix (e.g. "server.key::$DATA")
+    let no_ads = raw_base.split(':').next().unwrap_or(raw_base);
+    let trimmed = no_ads.trim_end_matches(['.', ' ']);
+    let lower = trimmed.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        ".env.example" | ".env.sample" | ".env.template"
+    ) {
+        return false;
+    }
+    lower == ".env"
+        || lower.starts_with(".env.")
+        || lower == ".npmrc"
+        || lower == ".netrc"
+        || lower.ends_with(".pem")
+        || lower.ends_with(".key")
+        || lower.ends_with(".p12")
+        || lower.ends_with(".pfx")
+        || lower.ends_with(".jks")
+        || lower.ends_with(".keystore")
+        || matches!(lower.as_str(), "id_rsa" | "id_ed25519" | "id_dsa" | "id_ecdsa")
+}
 
-    let has_start = input
-        .get("StartLine")
-        .or_else(|| input.get("start_line"))
-        .and_then(Value::as_u64)
-        .is_some();
-    let has_end = input
-        .get("EndLine")
-        .or_else(|| input.get("end_line"))
-        .and_then(Value::as_u64)
-        .is_some();
+fn is_sensitive_path(path: &Path) -> bool {
+    if let Some(base) = path.file_name().and_then(|n| n.to_str()) {
+        if is_sensitive_basename(base) {
+            return true;
+        }
+    }
+    // Check raw string tail as well in case Windows ADS suffix wasn't separated cleanly.
+    if let Some(raw) = path.to_str() {
+        if let Some(tail) = raw.rsplit(['\\', '/']).next() {
+            if is_sensitive_basename(tail) {
+                return true;
+            }
+        }
+    }
+    if let Ok(canon) = fs::canonicalize(path) {
+        if let Some(base) = canon.file_name().and_then(|n| n.to_str()) {
+            if is_sensitive_basename(base) {
+                return true;
+            }
+        }
+    }
+    false
+}
 
-    if has_start || has_end {
+/// Splits a shell command line on `;` and `\n` outside single/double quotes.
+fn split_shell_segments(cmd: &str) -> Vec<String> {
+    let mut segments = Vec::new();
+    let mut cur = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escape = false;
+    for ch in cmd.chars() {
+        if escape {
+            cur.push(ch);
+            escape = false;
+            continue;
+        }
+        if ch == '`' && in_double {
+            cur.push(ch);
+            escape = true;
+            continue;
+        }
+        if ch == '\'' && !in_double {
+            in_single = !in_single;
+            cur.push(ch);
+            continue;
+        }
+        if ch == '"' && !in_single {
+            in_double = !in_double;
+            cur.push(ch);
+            continue;
+        }
+        if !in_single && !in_double && (ch == ';' || ch == '\n' || ch == '\r') {
+            let trimmed = cur.trim();
+            if !trimmed.is_empty() {
+                segments.push(trimmed.to_string());
+            }
+            cur.clear();
+            continue;
+        }
+        cur.push(ch);
+    }
+    let trimmed = cur.trim();
+    if !trimmed.is_empty() {
+        segments.push(trimmed.to_string());
+    }
+    segments
+}
+
+/// Returns the segment text with single/double quoted contents blanked out.
+fn blank_quoted(seg: &str) -> String {
+    let mut out = String::with_capacity(seg.len());
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escape = false;
+    for ch in seg.chars() {
+        if escape {
+            out.push(' ');
+            escape = false;
+            continue;
+        }
+        if ch == '`' && in_double {
+            out.push(' ');
+            escape = true;
+            continue;
+        }
+        if ch == '\'' && !in_double {
+            in_single = !in_single;
+            out.push(' ');
+            continue;
+        }
+        if ch == '"' && !in_single {
+            in_double = !in_double;
+            out.push(' ');
+            continue;
+        }
+        if in_single || in_double {
+            out.push(' ');
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Tokenizes a shell segment while preserving whether each token was quoted.
+fn tokenize_segment(seg: &str) -> Vec<(String, bool)> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escape = false;
+    let mut quoted = false;
+    for ch in seg.chars() {
+        if escape {
+            cur.push(ch);
+            escape = false;
+            continue;
+        }
+        if ch == '`' && in_double {
+            escape = true;
+            continue;
+        }
+        if ch == '\'' && !in_double {
+            in_single = !in_single;
+            quoted = true;
+            continue;
+        }
+        if ch == '"' && !in_single {
+            in_double = !in_double;
+            quoted = true;
+            continue;
+        }
+        if !in_single && !in_double && ch.is_whitespace() {
+            if !cur.is_empty() || quoted {
+                tokens.push((std::mem::take(&mut cur), quoted));
+                quoted = false;
+            }
+            continue;
+        }
+        cur.push(ch);
+    }
+    if !cur.is_empty() || quoted {
+        tokens.push((cur, quoted));
+    }
+    tokens
+}
+
+fn has_file_redirection(unquoted_seg: &str) -> bool {
+    let bytes = unquoted_seg.as_bytes();
+    for i in 0..bytes.len() {
+        if bytes[i] == b'>' {
+            let prev = if i > 0 { bytes[i - 1] } else { b' ' };
+            let next = if i + 1 < bytes.len() {
+                bytes[i + 1]
+            } else {
+                b' '
+            };
+            // Skip stream merges (2>&1, 1>&2, *>&1) and arrows (->)
+            if prev == b'-' || next == b'&' {
+                continue;
+            }
+            return true;
+        }
+    }
+    false
+}
+
+fn segment_has_limit(seg: &str) -> bool {
+    let unquoted = blank_quoted(seg).to_ascii_lowercase();
+    if has_file_redirection(&unquoted) {
+        return true;
+    }
+    let words: Vec<&str> = unquoted
+        .split(|c: char| c.is_whitespace() || c == '|')
+        .filter(|w| !w.is_empty())
+        .collect();
+    let has_word = |target: &str| words.iter().any(|&w| w == target);
+    let has_prefix_flag = |flag: &str| {
+        words
+            .iter()
+            .any(|&w| w == flag || w.starts_with(&format!("{flag}=")))
+    };
+
+    if has_word("-totalcount")
+        || has_word("-tail")
+        || has_word("measure-object")
+        || has_prefix_flag("--stat")
+        || has_prefix_flag("--name-only")
+        || has_prefix_flag("--name-status")
+        || has_prefix_flag("--format")
+        || has_word("fold-log")
+        || has_word("out-file")
+        || has_word("set-content")
+    {
+        return true;
+    }
+    has_word("select-object") && (has_word("-first") || has_word("-last"))
+}
+
+fn is_git_exe(tok: &str) -> bool {
+    let base = tok.rsplit(['\\', '/']).next().unwrap_or(tok);
+    matches!(base.to_ascii_lowercase().as_str(), "git" | "git.exe")
+}
+
+/// Returns `(subcommand, args_slice)` for a git invocation at the start of a segment.
+fn parse_git_subcommand(tokens: &[(String, bool)]) -> Option<(String, &[(String, bool)])> {
+    let (first, first_quoted) = tokens.first()?;
+    if *first_quoted || !is_git_exe(first) {
         return None;
     }
+    let mut i = 1usize;
+    while i < tokens.len() {
+        let (tok, is_q) = &tokens[i];
+        if !*is_q && matches!(tok.as_str(), "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace") {
+            i += 2;
+            continue;
+        }
+        if !*is_q && tok.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        return Some((tok.to_ascii_lowercase(), &tokens[i + 1..]));
+    }
+    None
+}
+
+fn is_rev_colon_path(tok: &str) -> bool {
+    let bytes = tok.as_bytes();
+    let is_win_drive = bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/');
+    let lower = tok.to_ascii_lowercase();
+    tok.contains(':') && !is_win_drive && !lower.starts_with("http://") && !lower.starts_with("https://")
+}
+
+fn is_unbounded_git_show_segment(tokens: &[(String, bool)]) -> bool {
+    let Some((subcmd, args)) = parse_git_subcommand(tokens) else {
+        return false;
+    };
+    if subcmd != "show" {
+        return false;
+    }
+    args.iter().any(|(tok, is_q)| {
+        if !*is_q && tok.starts_with('-') {
+            return false;
+        }
+        is_rev_colon_path(tok)
+    })
+}
+
+fn is_unbounded_git_diff_segment(tokens: &[(String, bool)]) -> bool {
+    let Some((subcmd, args)) = parse_git_subcommand(tokens) else {
+        return false;
+    };
+    if subcmd != "diff" {
+        return false;
+    }
+    // Any non-flag positional token (path or rev range) counts as bounded;
+    // pure flags like `-U3`, `--no-color`, `--cached`, `--staged` do not.
+    args.iter().all(|(tok, is_q)| !*is_q && tok.starts_with('-'))
+}
+
+/// Evaluates a PreToolUse `read_file`/`view_file` payload.
+/// Blocks sensitive files (.env/keys) regardless of line range, blind reads
+/// over `cap` lines, oversized binary/large files, invalid ranges, and range
+/// bypasses spanning more than `cap` lines.
+pub fn evaluate_read_guard(stdin_json: &Value, cap: usize) -> Option<Value> {
+    let input = extract_tool_args(stdin_json);
 
     let path_str = input
         .get("Path")
@@ -339,24 +613,119 @@ pub fn evaluate_read_guard(stdin_json: &Value, cap: usize) -> Option<Value> {
         .and_then(Value::as_str)?;
 
     let path = Path::new(path_str);
+    if is_sensitive_path(path) {
+        return Some(json!({
+            "decision": "deny",
+            "reason": "Arquivo sensível (.env/chave): leitura bloqueada."
+        }));
+    }
+
+    let start_opt = input
+        .get("StartLine")
+        .or_else(|| input.get("start_line"))
+        .and_then(Value::as_u64)
+        .map(|s| s.max(1));
+    let end_opt = input
+        .get("EndLine")
+        .or_else(|| input.get("end_line"))
+        .and_then(Value::as_u64);
+
+    if let (Some(start), Some(end)) = (start_opt, end_opt) {
+        if end < start {
+            return Some(json!({
+                "decision": "deny",
+                "reason": format!(
+                    "Invalid read range on {} (EndLine {} < StartLine {}).",
+                    path_str, end, start
+                )
+            }));
+        }
+        if (end - start + 1) <= cap as u64 {
+            return None;
+        }
+    }
+
+    const MAX_INSPECT_BYTES: u64 = 2 * 1024 * 1024;
+    let Ok(meta) = fs::metadata(path) else {
+        return None;
+    };
+    if meta.len() > MAX_INSPECT_BYTES {
+        return Some(json!({
+            "decision": "deny",
+            "reason": format!(
+                "Blocked read of oversized file {} ({} bytes > {} cap). Use read_file with StartLine/EndLine <= {} lines or agy-fast batch_search.",
+                path_str, meta.len(), MAX_INSPECT_BYTES, cap
+            )
+        }));
+    }
+
     let Ok(bytes) = fs::read(path) else {
         return None;
     };
-    let line_count = bytes.iter().filter(|&&b| b == b'\n').count() + 1;
-    if line_count <= cap {
+    let line_count = if bytes.is_empty() {
+        0
+    } else {
+        let newlines = bytes.iter().filter(|&&b| b == b'\n').count();
+        if bytes.ends_with(b"\n") {
+            newlines
+        } else {
+            newlines + 1
+        }
+    };
+
+    let sample_len = bytes.len().min(8192);
+    let looks_binary = bytes[..sample_len].contains(&0)
+        || (bytes.len() > 256 * 1024 && line_count <= 2);
+    if looks_binary && !(start_opt.is_some() && end_opt.is_some()) {
+        return Some(json!({
+            "decision": "deny",
+            "reason": format!(
+                "Blocked blind read of binary/single-line dump {} ({} bytes). Use targeted inspection instead.",
+                path_str, bytes.len()
+            )
+        }));
+    }
+
+    let effective_span = match (start_opt, end_opt) {
+        (Some(start), Some(end)) => {
+            let clamped_end = end.min(line_count as u64);
+            if start > line_count as u64 {
+                0
+            } else {
+                (clamped_end.saturating_sub(start) + 1) as usize
+            }
+        }
+        (Some(start), None) => line_count.saturating_sub(start.saturating_sub(1) as usize),
+        (None, Some(end)) => (end as usize).min(line_count),
+        (None, None) => line_count,
+    };
+
+    if effective_span <= cap {
         return None;
     }
 
     let skeleton_hint = build_compact_ast_hint(path, &bytes, 600);
-    let reason = if skeleton_hint.is_empty() {
+    let reason = if start_opt.is_some() || end_opt.is_some() {
+        if skeleton_hint.is_empty() {
+            format!(
+                "Blocked oversized read range on {} ({} lines requested > {} cap). Use read_file with StartLine/EndLine <= {} lines.",
+                path_str, effective_span, cap, cap
+            )
+        } else {
+            format!(
+                "Blocked oversized read range on {} ({} lines requested > {} cap). Use read_file with StartLine/EndLine <= {} lines. Outline: {}",
+                path_str, effective_span, cap, cap, skeleton_hint
+            )
+        }
+    } else if skeleton_hint.is_empty() {
         format!(
-            "Blocked blind read of {} ({} lines > {} cap). Use agy-fast batch_search, quick_outline ou read_file(StartLine,EndLine<=200).",
-            path_str, line_count, cap
+            "Blocked blind read of {} ({} lines > {} cap). Use agy-fast batch_search, quick_outline ou read_file(StartLine,EndLine<={}).",
+            path_str, line_count, cap, cap
         )
     } else {
         format!(
-            "Blocked blind read of {} ({} lines > {} cap). Use agy-fast batch_search, quick_outline ou read_file(StartLine,EndLine<=200). Outline: {}",
-            path_str, line_count, cap, skeleton_hint
+            "Blocked blind read of {} ({} lines > {} cap). Use agy-fast batch_search, quick_outline ou read_file(StartLine,EndLine<={}). Outline: {}",
+            path_str, line_count, cap, cap, skeleton_hint
         )
     };
     Some(json!({
@@ -701,37 +1070,44 @@ pub fn evaluate_browser_guard(stdin_json: &Value, max_script_bytes: usize) -> Op
     None
 }
 
-/// Evaluates a PreToolUse `run_command` payload and blocks common unbounded stdout dumps.
+/// Evaluates a PreToolUse `run_command` payload per segment and blocks common unbounded stdout dumps.
 pub fn evaluate_cmd_guard(stdin_json: &Value) -> Option<Value> {
     let input = extract_tool_args(stdin_json);
     let cmd = input
         .get("CommandLine")
         .or_else(|| input.get("command"))
         .and_then(Value::as_str)?;
-    let lower = cmd.to_ascii_lowercase();
-    let has_limit = lower.contains("-totalcount")
-        || lower.contains("-tail")
-        || lower.contains("select-object")
-        || lower.contains("measure-object")
-        || lower.contains("--stat")
-        || lower.contains("--name-only")
-        || lower.contains("fold-log");
-    if has_limit {
-        return None;
-    }
 
-    let trimmed = lower.trim();
-    if trimmed.starts_with("get-content ") || trimmed.contains("; get-content ") {
-        return Some(json!({
-            "decision": "deny",
-            "reason": "Blocked unbounded Get-Content. Add -TotalCount 80, -Tail 80, or pipe to Select-Object -First 50 (or use read_file with StartLine/EndLine)."
-        }));
-    }
-    if trimmed == "git diff" || trimmed == "git diff --cached" {
-        return Some(json!({
-            "decision": "deny",
-            "reason": "Blocked unbounded git diff. Use `git diff --stat` or pass a specific file path."
-        }));
+    for seg in split_shell_segments(cmd) {
+        if segment_has_limit(&seg) {
+            continue;
+        }
+        let tokens = tokenize_segment(&seg);
+        if let Some((first, first_quoted)) = tokens.first() {
+            if !*first_quoted {
+                let first_low = first.to_ascii_lowercase();
+                if matches!(first_low.as_str(), "get-content" | "gc" | "cat" | "type")
+                    && tokens.len() >= 2
+                {
+                    return Some(json!({
+                        "decision": "deny",
+                        "reason": "Blocked unbounded Get-Content. Add -TotalCount 80, -Tail 80, or pipe to Select-Object -First 50 (or use read_file with StartLine/EndLine)."
+                    }));
+                }
+            }
+        }
+        if is_unbounded_git_diff_segment(&tokens) {
+            return Some(json!({
+                "decision": "deny",
+                "reason": "Blocked unbounded git diff. Use `git diff --stat` or pass a specific file path."
+            }));
+        }
+        if is_unbounded_git_show_segment(&tokens) {
+            return Some(json!({
+                "decision": "deny",
+                "reason": "Blocked unbounded git show <rev>:<path>. Pipe to `Select-Object -First 120`, redirect to a temp file and use read_file(StartLine,EndLine), or pass `--stat`."
+            }));
+        }
     }
     None
 }

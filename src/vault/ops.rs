@@ -168,7 +168,10 @@ pub fn brief_for_role_with_graphify(
     let mut core_stmt = conn
         .prepare(
             "SELECT doc_id, summary FROM vault_docs
-             WHERE scope IN ('global', ?1) AND doc_type IN ('global', 'project', 'core')
+             WHERE scope IN ('global', ?1)
+               AND doc_type IN ('global', 'project', 'core')
+               AND COALESCE(status, 'active') = 'active'
+               AND COALESCE(doc_id, '') != 'core-rules'
              ORDER BY CASE WHEN scope = ?1 THEN 0 ELSE 1 END, COALESCE(priority, 3) ASC, path ASC
              LIMIT 4",
         )
@@ -716,5 +719,36 @@ fn single_line(s: &str, max_chars: usize) -> String {
         let mut out: String = flat.chars().take(max_chars.saturating_sub(1)).collect();
         out.push('…');
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::brain::schema::init_schema;
+    use rusqlite::Connection;
+
+    #[test]
+    fn brief_excludes_core_rules_archived_and_reference_docs() {
+        let conn = Connection::open_in_memory().unwrap();
+        init_schema(&conn).unwrap();
+        let insert = |path: &str, doc_id: &str, scope: &str, doc_type: &str, status: &str, prio: i64, summary: &str| {
+            conn.execute(
+                "INSERT INTO vault_docs (path, doc_id, scope, doc_type, role, status, priority, updated_at, mtime, size, blake3, frontmatter_json, summary)
+                 VALUES (?1, ?2, ?3, ?4, 'orchestrator', ?5, ?6, '2026-12-27', 0, 10, 'h', '{}', ?7)",
+                params![path, doc_id, scope, doc_type, status, prio, summary],
+            )
+            .unwrap();
+        };
+        insert("00_global/rules.md", "core-rules", "global", "global", "active", 1, "dup global rules");
+        insert("01_projects/demo/old.md", "demo-old", "project:demo", "project", "archived", 1, "archived note");
+        insert("01_projects/demo/ref.md", "demo-ref", "project:demo", "reference", "active", 1, "reference note");
+        insert("01_projects/demo/stack.md", "demo-stack", "project:demo", "project", "active", 2, "active stack note");
+
+        let out = brief_for_role_with_graphify(&conn, "demo", "orchestrator", 400, None).unwrap();
+        assert!(out.contains("demo-stack"), "expected active project doc in brief: {out}");
+        assert!(!out.contains("core-rules"), "core-rules must be excluded from boot brief: {out}");
+        assert!(!out.contains("demo-old"), "archived doc must be excluded: {out}");
+        assert!(!out.contains("demo-ref"), "reference doc must be excluded: {out}");
     }
 }

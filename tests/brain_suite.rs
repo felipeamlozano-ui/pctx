@@ -452,6 +452,225 @@ fn read_guard_includes_ast_outline_and_cmd_guard_blocks_dumps() {
     }))
     .is_none());
 
+    // Sensitive files blocked with and without line ranges; templates allowed
+    for secret in [
+        ".env",
+        ".env.local",
+        ".npmrc",
+        ".netrc",
+        "id_rsa",
+        "id_ed25519",
+        "id_dsa",
+        "id_ecdsa",
+        "server.key",
+        "cert.pem",
+        "bundle.p12",
+        "store.pfx",
+        "app.jks",
+        "release.keystore",
+    ] {
+        ws.write(secret, "SECRET=1\n");
+        let sp = ws.path.join(secret).to_string_lossy().to_string();
+        assert_eq!(
+            evaluate_read_guard(
+                &json!({ "toolCall": { "name": "read_file", "args": { "Path": sp } } }),
+                250
+            )
+            .unwrap()["decision"],
+            "deny",
+            "expected deny for {secret}"
+        );
+        assert_eq!(
+            evaluate_read_guard(
+                &json!({ "toolCall": { "name": "read_file", "args": { "Path": sp, "StartLine": 1, "EndLine": 10 } } }),
+                250
+            )
+            .unwrap()["decision"],
+            "deny",
+            "expected deny with range for {secret}"
+        );
+    }
+    // Windows ADS suffix and trailing dot/space on sensitive filename
+    let ads_path = format!("{}\\server.key::$DATA", ws.path.to_string_lossy());
+    assert_eq!(
+        evaluate_read_guard(
+            &json!({ "toolCall": { "name": "read_file", "args": { "Path": ads_path } } }),
+            250
+        )
+        .unwrap()["decision"],
+        "deny"
+    );
+    let trail_path = format!("{}\\server.key. ", ws.path.to_string_lossy());
+    assert_eq!(
+        evaluate_read_guard(
+            &json!({ "toolCall": { "name": "read_file", "args": { "Path": trail_path } } }),
+            250
+        )
+        .unwrap()["decision"],
+        "deny"
+    );
+
+    // Oversized file (>2MB) denied before full read; binary 1-line dump denied
+    let huge_path = ws.path.join("huge.log");
+    fs::write(&huge_path, vec![b'x'; 2 * 1024 * 1024 + 16]).unwrap();
+    assert_eq!(
+        evaluate_read_guard(
+            &json!({ "toolCall": { "name": "read_file", "args": { "Path": huge_path.to_string_lossy().to_string() } } }),
+            250
+        )
+        .unwrap()["decision"],
+        "deny"
+    );
+    let bin_path = ws.path.join("blob.dat");
+    fs::write(&bin_path, [b'A', 0u8, b'B', b'C']).unwrap();
+    assert_eq!(
+        evaluate_read_guard(
+            &json!({ "toolCall": { "name": "read_file", "args": { "Path": bin_path.to_string_lossy().to_string() } } }),
+            250
+        )
+        .unwrap()["decision"],
+        "deny"
+    );
+    // Safe env templates allowed
+    for safe_env in [".env.example", ".env.sample", ".env.template"] {
+        ws.write(safe_env, "FOO=bar\n");
+        let sp = ws.path.join(safe_env).to_string_lossy().to_string();
+        assert!(
+            evaluate_read_guard(
+                &json!({ "toolCall": { "name": "read_file", "args": { "Path": sp } } }),
+                250
+            )
+            .is_none(),
+            "expected allow for template {safe_env}"
+        );
+    }
+
+    // Exact cap lines with trailing newline must be allowed (no off-by-one)
+    let exact_cap: String = (0..250).map(|i| format!("line {i}\n")).collect();
+    ws.write("exact_250.txt", &exact_cap);
+    let exact_path = ws.path.join("exact_250.txt").to_string_lossy().to_string();
+    assert!(evaluate_read_guard(
+        &json!({ "toolCall": { "name": "read_file", "args": { "Path": exact_path } } }),
+        250
+    )
+    .is_none());
+
+    // Missing file allowed (no crash)
+    let missing = ws.path.join("does_not_exist.rs").to_string_lossy().to_string();
+    assert!(evaluate_read_guard(
+        &json!({ "toolCall": { "name": "read_file", "args": { "Path": missing } } }),
+        250
+    )
+    .is_none());
+
+    // Oversized range bypass blocked (message mentions cap 250); valid <= cap allowed
+    let deny_range = evaluate_read_guard(
+        &json!({ "toolCall": { "name": "read_file", "args": { "Path": path, "StartLine": 1, "EndLine": 500 } } }),
+        250,
+    )
+    .unwrap();
+    assert_eq!(deny_range["decision"], "deny");
+    let rr = deny_range["reason"].as_str().unwrap();
+    assert!(rr.contains("alpha_entry"));
+    assert!(rr.contains("<= 250"));
+    assert!(evaluate_read_guard(
+        &json!({ "toolCall": { "name": "read_file", "args": { "Path": path, "StartLine": 1, "EndLine": 200 } } }),
+        250,
+    )
+    .is_none());
+    // StartLine=0 normalized cleanly; EndLine < StartLine denied; EndLine-only > cap denied
+    assert!(evaluate_read_guard(
+        &json!({ "toolCall": { "name": "read_file", "args": { "Path": path, "StartLine": 0, "EndLine": 50 } } }),
+        250,
+    )
+    .is_none());
+    assert_eq!(
+        evaluate_read_guard(
+            &json!({ "toolCall": { "name": "read_file", "args": { "Path": path, "StartLine": 100, "EndLine": 50 } } }),
+            250
+        )
+        .unwrap()["decision"],
+        "deny"
+    );
+    assert_eq!(
+        evaluate_read_guard(
+            &json!({ "toolCall": { "name": "read_file", "args": { "Path": path, "StartLine": 1 } } }),
+            250
+        )
+        .unwrap()["decision"],
+        "deny"
+    );
+    assert_eq!(
+        evaluate_read_guard(
+            &json!({ "toolCall": { "name": "read_file", "args": { "Path": path, "EndLine": 290 } } }),
+            250
+        )
+        .unwrap()["decision"],
+        "deny"
+    );
+
+    // Dart >250 lines returns AST outline with real symbols
+    let mut big_dart = String::from("class VoiceEngine {\n  void synthesize() {}\n");
+    for i in 0..280 {
+        big_dart.push_str(&format!("  // line {i}\n"));
+    }
+    big_dart.push_str("}\n");
+    ws.write("lib/voice.dart", &big_dart);
+    let dart_path = ws.path.join("lib/voice.dart").to_string_lossy().to_string();
+    let deny_dart = evaluate_read_guard(
+        &json!({ "toolCall": { "name": "read_file", "args": { "Path": dart_path } } }),
+        250,
+    )
+    .unwrap();
+    assert_eq!(deny_dart["decision"], "deny");
+    let dart_reason = deny_dart["reason"].as_str().unwrap();
+    assert!(dart_reason.contains("Outline:"));
+    assert!(dart_reason.contains("VoiceEngine"));
+    assert!(dart_reason.contains("synthesize"));
+
+    // cmd-guard: segment-aware checks, aliases, git.exe, bypass resistance, no false positives
+    for blocked in [
+        "git show 0d327f6:backend/script.py",
+        "git.exe show 0d327f6:backend/script.py",
+        "git show 0d327f6:backend/script.py 2>&1",
+        "git show 0d327f6:backend/script.py; echo --stat",
+        "echo \"a>b\"; git show 0d327f6:backend/script.py",
+        "git show 0d327f6:backend/script.py | Select-Object -Skip 10",
+        "gc foo.log",
+        "cat foo.log",
+        "type foo.log",
+        "echo ok;get-content foo.log",
+        "echo \"C:\\dir\\\"; git show 0d327f6:backend/script.py",
+        "cat report--format.txt",
+        "git diff -U3",
+        "git diff --cached --no-color",
+    ] {
+        assert_eq!(
+            evaluate_cmd_guard(&json!({
+                "toolCall": { "name": "run_command", "args": { "CommandLine": blocked } }
+            }))
+            .unwrap()["decision"],
+            "deny",
+            "expected cmd-guard deny for: {blocked}"
+        );
+    }
+    for allowed in [
+        "git show 0d327f6:backend/script.py | Select-Object -First 80",
+        "git show --stat 0d327f6",
+        "git -C C:\\repo show HEAD",
+        "git show 0d327f6:backend/script.py > out.txt",
+        "git commit -m \"show a:b\"",
+        "echo '{\"CommandLine\":\"git show 0d327f6:a.py\"}'",
+    ] {
+        assert!(
+            evaluate_cmd_guard(&json!({
+                "toolCall": { "name": "run_command", "args": { "CommandLine": allowed } }
+            }))
+            .is_none(),
+            "expected cmd-guard allow for: {allowed}"
+        );
+    }
+
     // Non-git temp dir returns empty snapshot safely
     assert!(compact_git_snapshot(&ws.path).is_empty());
 }

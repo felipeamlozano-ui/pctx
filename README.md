@@ -1,6 +1,22 @@
-# `pctx` v3.1 — Núcleo de Contexto Persistente, Mini-LSP Local, Guardrails & Quota
+# `pctx` v3.2 — Núcleo de Contexto Persistente, Mini-LSP Local, Guardrails Endurecidos & Quota
 
 `pctx` é um motor em **Rust** de contexto persistente, economia máxima de tokens e memória multi-projeto, construído sobre **SQLite WAL + FTS5 + `tree-sitter` + `petgraph` + `blake3` + `pulldown-cmark` + `serde_yaml`**, integrado ao **Obsidian Vault** (`~/PctxVault`).
+
+---
+
+## Novidades da `v3.2`
+
+- **`read-guard` Unificado (Segredos + Anti-Bypass de Faixa):**
+  - Substitui hooks locais duplicados (como `guard.mjs`), bloqueando arquivos sensíveis **antes** da checagem de linhas: `.env`, `.env.*`, `.npmrc`, `.netrc`, `*.pem`, `*.key`, `*.p12`, `*.pfx`, `*.jks`, `*.keystore`, `id_rsa`, `id_ed25519`, `id_dsa`, `id_ecdsa` (normalizando ADS Windows `::$DATA`, trailing dot/space e `canonicalize` de symlinks). Templates `.env.example`, `.env.sample` e `.env.template` permanecem liberados.
+  - Fecha bypasses de range (`EndLine - StartLine + 1 > cap`, `StartLine` sem `EndLine`, `EndLine` sem `StartLine`), normaliza `StartLine=0`, rejeita `EndLine < StartLine`, corrige off-by-one de `line_count` com `\n` final, verifica `MAX_INSPECT_BYTES` (2 MB) antes de `fs::read`, bloqueia dumps binários/1-linha e usa `{cap}` dinâmico na mensagem com outline AST (`tree-sitter` para Dart, Python, Rust, TS/JS, C/C++).
+- **`cmd-guard` Por Segmento (PowerShell-Aware):**
+  - Divide comandos em `;` e `\n` respeitando aspas e **escape PowerShell com backtick** (`` ` ``).
+  - Avalia limites por **tokens exatos** (evita bypass por substring como `report--format.txt` ou por `Select-Object` sem `-First`/`-Last` / em outro segmento) e ignora `2>&1` / `->` ao detectar redirecionamento de arquivo.
+  - Suporta `git.exe`, valida o subcomando real pulando flags globais (`-C`, `-c`, `--git-dir`, `--work-tree`, `--namespace`), bloqueia `git show <rev>:<path>` e qualquer `git diff` sem path posicional (`-U3`, `--no-color`, `--cached`, `--staged`), além de `Get-Content` e aliases (`gc`, `cat`, `type`). Zero falsos positivos em `git commit -m "show a:b"` ou strings JSON.
+- **`pctx quota` Sem Falsos Positivos:**
+  - Remove o match pré-parse na linha JSON inteira; `hook_denies` agora inspeciona apenas o campo `error` (string ou objeto/array JSON não-vazio) e `content` em entradas `ERROR`, ignorando `null`, `""`/whitespace, `{}` e `[]`.
+- **`SessionStart` / `pctx brief` Enxuto:**
+  - Filtra `COALESCE(status, 'active') = 'active' AND COALESCE(doc_id, '') != 'core-rules'`, evitando duplicar no boot o que já vem em `<user_rules>` e permitindo arquivar notas diagnósticas como `type: reference` (ainda acessíveis via `pctx_recall`).
 
 ---
 
@@ -48,11 +64,13 @@ Base real auditada: **1.217 chamadas de API / 118,05M tokens processados** (`11,
 
 ## Instalação Principal
 
-### Instalador Windows `.exe` (Recomendado)
-Baixe `pctx-windows-setup.exe` na página de [Releases](https://github.com/felipeamlozano-ui/pctx/releases) e execute:
+### Instalador Windows Universal `.exe` (Recomendado)
+Baixe `pctx-windows-setup.exe` na página de [Releases](https://github.com/felipeamlozano-ui/pctx/releases/latest) e execute:
 ```powershell
 .\pctx-windows-setup.exe
 ```
+Auto-contido (embute `pctx.exe`), cria/isola `~/PctxVault`, verifica pré-requisitos, instala atomicamente em `~/.gemini/bin/pctx.exe`, configura MCP minimal + hooks `v3.2` + skill e executa o `sync` inicial.
+
 Opções: `--bin-dir <DIR>`, `--vault-dir <DIR>` (default `~/PctxVault`), `--no-auto-rule`, `--quiet`.
 
 Para compilar o instalador `.exe` localmente:

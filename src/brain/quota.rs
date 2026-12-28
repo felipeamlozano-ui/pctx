@@ -100,10 +100,6 @@ fn parse_session_transcript(id: &str, path: &Path) -> SessionQuota {
         if trimmed.is_empty() {
             continue;
         }
-        let lower = trimmed.to_ascii_lowercase();
-        if lower.contains("denied by pre-tool hook") || lower.contains("hook_deny") {
-            hook_denies += 1;
-        }
 
         let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
             continue;
@@ -156,12 +152,42 @@ fn parse_session_transcript(id: &str, path: &Path) -> SessionQuota {
         }
 
         // Error tracking (case-insensitive status matching for real transcripts with "ERROR")
-        let has_err = v.get("error").is_some_and(|e| !e.is_null())
-            || v.get("status")
-                .and_then(|s| s.as_str())
-                .is_some_and(|s| s.eq_ignore_ascii_case("error"));
+        let err_text = v.get("error").and_then(|e| match e {
+            Value::Null => None,
+            Value::String(s) => {
+                let t = s.trim();
+                if t.is_empty() {
+                    None
+                } else {
+                    Some(t.to_string())
+                }
+            }
+            Value::Object(map) if map.is_empty() => None,
+            Value::Array(arr) if arr.is_empty() => None,
+            other => Some(other.to_string()),
+        });
+        let is_err_status = v
+            .get("status")
+            .and_then(|s| s.as_str())
+            .is_some_and(|s| s.eq_ignore_ascii_case("error"));
+        let has_err = err_text.is_some() || is_err_status;
         if has_err {
             errors += 1;
+        }
+
+        // Hook deny tracking: inspect error field (string or JSON object/array)
+        // and content on ERROR entries, so reading source code/logs never inflates counts.
+        let contains_deny_phrase = |s: &str| {
+            let low = s.to_ascii_lowercase();
+            low.contains("denied by pre-tool hook") || low.contains("hook_deny")
+        };
+        let is_hook_deny = err_text.as_deref().is_some_and(contains_deny_phrase)
+            || (is_err_status
+                && v.get("content")
+                    .and_then(Value::as_str)
+                    .is_some_and(contains_deny_phrase));
+        if is_hook_deny {
+            hook_denies += 1;
         }
     }
 
@@ -288,6 +314,14 @@ mod tests {
             r#"{"type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-helium-low","input_tokens":1000,"cache_read_tokens":9000,"output_tokens":200}"#,
             r#"{"type":"PLANNER_RESPONSE","status":"ERROR","model":"gemini-helium-low","input_tokens":500,"cache_read_tokens":19500,"output_tokens":100,"error":"timeout"}"#,
             r#"{"type":"GENERIC","status":"ERROR","content":"tool call denied by pre-tool hook: Blocked"}"#,
+            r#"{"type":"GENERIC","status":"DONE","content":"source code mentioning denied by pre-tool hook and hook_deny"}"#,
+            r#"{"type":"GENERIC","status":"DONE","error":{"code":"HOOK_DENY","msg":"blocked"}}"#,
+            r#"{"type":"GENERIC","status":"ERROR","error":"tool_error","content":"denied by pre-tool hook: oversized"}"#,
+            r#"{"type":"GENERIC","status":"DONE","error":"","content":"empty error ignored"}"#,
+            r#"{"type":"GENERIC","status":"DONE","error":{},"content":"empty error object ignored"}"#,
+            r#"{"type":"GENERIC","status":"DONE","error":null,"content":"null error ignored"}"#,
+            r#"{"type":"GENERIC","status":"DONE","error":"   ","content":"whitespace error ignored"}"#,
+            r#"{"type":"GENERIC","status":"DONE","error":[],"content":"empty error array ignored"}"#,
         ];
         fs::write(&file, lines.join("\n")).unwrap();
 
@@ -298,8 +332,8 @@ mod tests {
         assert_eq!(q.input_tokens, 1_500);
         assert_eq!(q.cache_read_tokens, 28_500);
         assert_eq!(q.output_tokens, 300);
-        assert_eq!(q.errors, 2);
-        assert_eq!(q.hook_denies, 1);
+        assert_eq!(q.errors, 4);
+        assert_eq!(q.hook_denies, 3);
         assert_eq!(q.top_model, "gemini-helium-low");
         assert!((q.cache_hit_pct - 95.0).abs() < 0.01);
 
