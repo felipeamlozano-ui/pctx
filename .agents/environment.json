@@ -1,0 +1,3 @@
+{
+  "install": "CARGO_ENCODED_RUSTFLAGS=\"\" cargo fetch --locked && CARGO_ENCODED_RUSTFLAGS=\"\" cargo test --no-run --test brain_suite --bin pctx"
+}
