@@ -395,10 +395,8 @@ pub fn prune_ax_tree(
             // Step 3: keep alerts.
             let msg = if !name.is_empty() {
                 name
-            } else if let Some(v) = value {
-                v
             } else {
-                String::new()
+                value.unwrap_or_default()
             };
             if !msg.is_empty() {
                 alerts.push(msg);
@@ -622,56 +620,51 @@ mod tests {
     use super::*;
 
     fn noisy_enterprise_tree() -> Vec<AxNode> {
-        let mut children = Vec::new();
-        // Hidden and decorative noise
-        children.push(
+        let mut children = vec![
+            // Hidden and decorative noise
             AxNode::interactive(AxRole::Button, "Hidden Spy Button", Some(1)).with_hidden(true),
-        );
-        children.push(
             AxNode::interactive(AxRole::Link, "Aria Hidden Link", Some(2)).with_aria_hidden(true),
-        );
-        children.push(AxNode {
-            role: AxRole::Presentation,
-            name: "decorative icon".into(),
-            value: None,
-            level: None,
-            hidden: false,
-            ignored: false,
-            aria_hidden: false,
-            aria_invalid: false,
-            disabled: false,
-            checked: None,
-            backend_dom_node_id: None,
-            css_fallback: None,
-            xpath_fallback: None,
-            children: vec![AxNode::interactive(
-                AxRole::Button,
-                "Ignored Child",
-                Some(3),
-            )],
-        });
-
-        // Meaningful heading + alert
-        children.push(AxNode::heading(1, "Invoice Approval Portal"));
-        children.push(AxNode::heading(4, "Low Priority Subheading Dropped"));
-        children.push(AxNode::alert("Session expires in 5 minutes"));
-
-        // Deep generic empty wrappers around real interactive controls
-        children.push(AxNode::generic(vec![AxNode::generic(vec![
-            AxNode::interactive(AxRole::Textbox, "Search Invoice", Some(101))
-                .with_value("INV-2026-009")
-                .with_fallbacks(Some("#search"), Some("//input[@id='search']")),
-            AxNode::interactive(AxRole::Combobox, "Status", Some(102))
-                .with_value("Pending")
-                .with_invalid(true)
-                .with_fallbacks(
-                    Some("select[name=status]"),
-                    Some("//select[@name='status']"),
-                ),
-            AxNode::interactive(AxRole::Checkbox, "Select All", Some(103)).with_checked(true),
-            AxNode::interactive(AxRole::Button, "Approve Selected", Some(104))
-                .with_fallbacks(Some(".btn-approve"), Some("//button[text()='Approve']")),
-        ])]));
+            AxNode {
+                role: AxRole::Presentation,
+                name: "decorative icon".into(),
+                value: None,
+                level: None,
+                hidden: false,
+                ignored: false,
+                aria_hidden: false,
+                aria_invalid: false,
+                disabled: false,
+                checked: None,
+                backend_dom_node_id: None,
+                css_fallback: None,
+                xpath_fallback: None,
+                children: vec![AxNode::interactive(
+                    AxRole::Button,
+                    "Ignored Child",
+                    Some(3),
+                )],
+            },
+            // Meaningful heading + alert
+            AxNode::heading(1, "Invoice Approval Portal"),
+            AxNode::heading(4, "Low Priority Subheading Dropped"),
+            AxNode::alert("Session expires in 5 minutes"),
+            // Deep generic empty wrappers around real interactive controls
+            AxNode::generic(vec![AxNode::generic(vec![
+                AxNode::interactive(AxRole::Textbox, "Search Invoice", Some(101))
+                    .with_value("INV-2026-009")
+                    .with_fallbacks(Some("#search"), Some("//input[@id='search']")),
+                AxNode::interactive(AxRole::Combobox, "Status", Some(102))
+                    .with_value("Pending")
+                    .with_invalid(true)
+                    .with_fallbacks(
+                        Some("select[name=status]"),
+                        Some("//select[@name='status']"),
+                    ),
+                AxNode::interactive(AxRole::Checkbox, "Select All", Some(103)).with_checked(true),
+                AxNode::interactive(AxRole::Button, "Approve Selected", Some(104))
+                    .with_fallbacks(Some(".btn-approve"), Some("//button[text()='Approve']")),
+            ])]),
+        ];
 
         // Add lots of noisy table/link items to blow past 800 tokens if untruncated
         for i in 0..120 {
