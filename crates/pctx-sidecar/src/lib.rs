@@ -1,6 +1,7 @@
 pub mod classifier;
 pub mod hybrid;
 pub mod idle_guard;
+pub mod models;
 pub mod probe;
 pub mod tiers;
 
