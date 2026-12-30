@@ -280,18 +280,6 @@ pub fn tool_schemas(profile: McpProfile) -> Value {
             }
         },
         {
-            "name": "pctx_handoff",
-            "description": "Compile a deterministic zero-loss state snapshot (JSON + Markdown) for session renewal.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "workspace": { "type": "string" },
-                    "next_step": { "type": "string" },
-                    "max_tokens": { "type": "integer" }
-                }
-            }
-        },
-        {
             "name": "pctx_graph_query",
             "description": "Query the incremental Tree-sitter + PageRank CodeGraph for relevant files, dependencies, and cycles within a byte budget.",
             "inputSchema": {
@@ -842,5 +830,25 @@ mod tests {
         assert_eq!(stats["total_runs"], 1);
 
         let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn tool_schemas_have_unique_names_for_both_profiles() {
+        for profile in [McpProfile::Minimal, McpProfile::Full] {
+            let tools = tool_schemas(profile);
+            let arr = tools.as_array().expect("tool_schemas should return array");
+            let mut seen = std::collections::HashSet::new();
+            for tool in arr {
+                let name = tool["name"].as_str().expect("tool must have name");
+                assert!(
+                    seen.insert(name.to_string()),
+                    "duplicate tool '{name}' in {profile:?}"
+                );
+            }
+            assert!(
+                seen.contains("pctx_handoff"),
+                "pctx_handoff must be present in {profile:?}"
+            );
+        }
     }
 }
