@@ -138,16 +138,12 @@ pub fn discover_ws_debugger_url(base_url: &str) -> Result<String, CdpError> {
     discover_cdp_version_url(base_url)
 }
 
-/// Same as `discover_cdp_version_url` with an explicit socket timeout.
-pub fn discover_cdp_version_url_with_timeout(
-    base_url: &str,
-    timeout: Duration,
-) -> Result<String, CdpError> {
+fn http_get_body(base_url: &str, suffix: &str, timeout: Duration) -> Result<String, CdpError> {
     let (host, port, prefix) = parse_http_host_port(base_url)?;
     let path = if prefix.is_empty() {
-        "/json/version".to_string()
+        suffix.to_string()
     } else {
-        format!("{prefix}/json/version")
+        format!("{prefix}{suffix}")
     };
 
     let addr = format!("{host}:{port}")
@@ -170,15 +166,31 @@ pub fn discover_cdp_version_url_with_timeout(
         .write_all(req.as_bytes())
         .map_err(|e| CdpError::ConnectionFailed(base_url.to_string(), e.to_string()))?;
 
-    let mut buf = String::new();
-    stream
-        .read_to_string(&mut buf)
-        .map_err(|e| CdpError::ConnectionFailed(base_url.to_string(), e.to_string()))?;
+    // Read headers first, then read exactly Content-Length bytes when present.
+    // Chrome's CDP HTTP server on Windows may ignore `Connection: close` and keep
+    // the socket open, causing `read_to_string` to block until WSAETIMEDOUT (10060).
+    let mut raw = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let header_end = loop {
+        let n = stream
+            .read(&mut chunk)
+            .map_err(|e| CdpError::ConnectionFailed(base_url.to_string(), e.to_string()))?;
+        if n == 0 {
+            break None;
+        }
+        raw.extend_from_slice(&chunk[..n]);
+        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+            break Some((pos, 4));
+        }
+        if let Some(pos) = raw.windows(2).position(|w| w == b"\n\n") {
+            break Some((pos, 2));
+        }
+    };
 
-    let (head, body) = buf
-        .split_once("\r\n\r\n")
-        .or_else(|| buf.split_once("\n\n"))
+    let (head_len, sep_len) = header_end
         .ok_or_else(|| CdpError::InvalidResponse("missing HTTP header terminator".to_string()))?;
+    let head = String::from_utf8_lossy(&raw[..head_len]).into_owned();
+    let body_start = head_len + sep_len;
 
     let status_line = head.lines().next().unwrap_or_default();
     if !status_line.contains(" 200") {
@@ -187,8 +199,73 @@ pub fn discover_cdp_version_url_with_timeout(
         )));
     }
 
-    let info = parse_version_response(body.trim())?;
+    let content_length: Option<usize> = head.lines().find_map(|line| {
+        let (k, v) = line.split_once(':')?;
+        if k.trim().eq_ignore_ascii_case("content-length") {
+            v.trim().parse::<usize>().ok()
+        } else {
+            None
+        }
+    });
+
+    if let Some(expected_len) = content_length {
+        while raw.len().saturating_sub(body_start) < expected_len {
+            let n = stream
+                .read(&mut chunk)
+                .map_err(|e| CdpError::ConnectionFailed(base_url.to_string(), e.to_string()))?;
+            if n == 0 {
+                break;
+            }
+            raw.extend_from_slice(&chunk[..n]);
+        }
+    } else {
+        let _ = stream.read_to_end(&mut raw);
+    }
+
+    let body_end = match content_length {
+        Some(len) => (body_start + len).min(raw.len()),
+        None => raw.len(),
+    };
+    Ok(String::from_utf8_lossy(&raw[body_start..body_end])
+        .trim()
+        .to_string())
+}
+
+/// Same as `discover_cdp_version_url` with an explicit socket timeout.
+pub fn discover_cdp_version_url_with_timeout(
+    base_url: &str,
+    timeout: Duration,
+) -> Result<String, CdpError> {
+    let body = http_get_body(base_url, "/json/version", timeout)?;
+    let info = parse_version_response(&body)?;
     Ok(info.web_socket_debugger_url)
+}
+
+/// Discover a page-level `webSocketDebuggerUrl` from `<base_url>/json/list`
+/// (required for `Page.*`, `Accessibility.*`, and `Runtime.*` CDP commands on Chrome).
+/// Falls back to `/json/version` if no page target is available.
+pub fn discover_page_ws_debugger_url_with_timeout(
+    base_url: &str,
+    timeout: Duration,
+) -> Result<String, CdpError> {
+    if let Ok(body) = http_get_body(base_url, "/json/list", timeout) {
+        if let Ok(targets) = serde_json::from_str::<Vec<serde_json::Value>>(&body) {
+            if let Some(ws) = targets.iter().find_map(|t| {
+                let kind = t.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                if kind == "page" {
+                    t.get("webSocketDebuggerUrl")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                        .map(|s| s.to_string())
+                } else {
+                    None
+                }
+            }) {
+                return Ok(ws);
+            }
+        }
+    }
+    discover_cdp_version_url_with_timeout(base_url, timeout)
 }
 
 /// Transport abstraction decoupling PlaybookRunner from the underlying CDP WebSocket driver.
@@ -356,7 +433,7 @@ impl CdpTransport for MockCdpTransport {
 
 #[cfg(feature = "cdp-ws")]
 mod ws_transport {
-    use super::{discover_ws_debugger_url, CdpConfig, CdpError, CdpTransport};
+    use super::{discover_page_ws_debugger_url_with_timeout, CdpConfig, CdpError, CdpTransport};
     use crate::playbook::SelectorTarget;
     use crate::pruner::{AxNode, AxRole};
     use futures_util::{SinkExt, StreamExt};
@@ -456,10 +533,11 @@ mod ws_transport {
             }
         }
 
-        /// Discover `webSocketDebuggerUrl` from `config.cdp_url` (`/json/version`) and connect.
+        /// Discover a page-level `webSocketDebuggerUrl` from `config.cdp_url` (`/json/list`,
+        /// falling back to `/json/version`) and connect.
         pub fn from_config(config: &CdpConfig) -> Result<Self, CdpError> {
-            let ws_url = discover_ws_debugger_url(&config.cdp_url)?;
             let timeout = Duration::from_millis(config.request_timeout_ms.max(100));
+            let ws_url = discover_page_ws_debugger_url_with_timeout(&config.cdp_url, timeout)?;
             Self::connect_with_timeout(&ws_url, timeout)
         }
 
