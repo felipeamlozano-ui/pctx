@@ -57,3 +57,11 @@ pub fn mem_search(
 ) -> Result<Vec<MemoryEntry>> {
     blackboard_for_workspace(workspace)?.search(query, namespace, limit, max_bytes)
 }
+
+pub fn mem_advance_epoch(workspace: &Path) -> Result<u64> {
+    blackboard_for_workspace(workspace)?.advance_epoch()
+}
+
+pub fn mem_current_epoch(workspace: &Path) -> Result<u64> {
+    blackboard_for_workspace(workspace)?.current_epoch()
+}

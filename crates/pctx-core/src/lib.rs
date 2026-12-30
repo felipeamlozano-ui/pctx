@@ -8,6 +8,7 @@ pub mod paths;
 pub mod policy;
 pub mod rules;
 pub mod stages;
+pub mod swarm;
 pub mod types;
 pub mod vault;
 pub mod web;

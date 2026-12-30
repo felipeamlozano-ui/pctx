@@ -1,5 +1,6 @@
 pub mod frontmatter;
 pub mod ops;
+pub mod sessions;
 pub mod sync;
 pub mod tasks;
 
