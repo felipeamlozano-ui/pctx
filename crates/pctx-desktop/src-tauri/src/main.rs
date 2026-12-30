@@ -181,13 +181,7 @@ async fn set_preset(state: State<'_, AppState>, preset: String) -> Result<Value,
 
 #[tauri::command]
 async fn compile_handoff(state: State<'_, AppState>) -> Result<Value, String> {
-    daemon_json(
-        &state.http,
-        Method::POST,
-        "/api/handoff/compile",
-        Some(json!({})),
-    )
-    .await
+    daemon_json(&state.http, Method::POST, "/api/handoff", Some(json!({}))).await
 }
 
 #[tauri::command]
