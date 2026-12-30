@@ -407,7 +407,15 @@ pub fn prepare(prompt: &str, ctx: &Ctx) -> Result<PreparedPackage> {
 
 pub fn expand_file(workspace: &Path, rel_path: &str, start_line: usize, max_lines: usize) -> Result<String> {
     let started = Instant::now();
-    let full = workspace.join(rel_path);
+    let rel = Path::new(rel_path);
+    if rel.is_absolute()
+        || rel
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(crate::types::PctxError::PathEscape(rel_path.to_string()));
+    }
+    let full = crate::types::ensure_contained(workspace, &workspace.join(rel))?;
     let content = fs::read_to_string(full)?;
     let start = start_line.saturating_sub(1);
     let slice: Vec<String> = content
@@ -669,5 +677,50 @@ fn log_metric(workspace: &Path, metric: &RunMetric) {
             line.push('\n');
             let _ = f.write_all(line.as_bytes());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::PctxError;
+
+    #[test]
+    fn expand_file_rejects_parent_dir_escape() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!("pctx_expand_dotdot_{nanos}"));
+        let ws = base.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        fs::write(base.join("secret.txt"), "top secret\n").unwrap();
+
+        let err = expand_file(&ws, "../secret.txt", 1, 10).unwrap_err();
+        assert!(matches!(err, PctxError::PathEscape(_)), "unexpected err: {err}");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn expand_file_rejects_symlink_escape() {
+        use std::os::unix::fs::symlink;
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!("pctx_expand_sym_{nanos}"));
+        let ws = base.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let secret = base.join("secret.txt");
+        fs::write(&secret, "top secret\n").unwrap();
+        symlink(&secret, ws.join("escape.txt")).unwrap();
+
+        let err = expand_file(&ws, "escape.txt", 1, 10).unwrap_err();
+        assert!(matches!(err, PctxError::PathEscape(_)), "unexpected err: {err}");
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

@@ -670,7 +670,13 @@ fn resolve_role_path(
 ) -> Result<PathBuf> {
     let expected_prefix = format!("01_projects/{project}/roles/{role}/");
     let norm = rel_doc_path.replace('\\', "/");
-    if !norm.starts_with(&expected_prefix) || norm.contains("..") {
+    if Path::new(&norm)
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(PctxError::PathEscape(rel_doc_path.to_string()));
+    }
+    if !norm.starts_with(&expected_prefix) {
         return Err(PctxError::Config(format!(
             "scope violation: '{rel_doc_path}' is outside '{expected_prefix}'"
         )));
@@ -684,16 +690,7 @@ fn resolve_role_path(
     )
     .map_err(|e| PctxError::Config(format!("role dir missing: {e}")))?;
     let target = vault_dir.join(&norm);
-    if target.exists() {
-        let canon = fs::canonicalize(&target)?;
-        if !canon.starts_with(&role_root) {
-            return Err(PctxError::Config(format!(
-                "symlink/path escape blocked: {}",
-                target.display()
-            )));
-        }
-    }
-    Ok(target)
+    crate::types::ensure_contained(&role_root, &target)
 }
 
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -750,5 +747,48 @@ mod tests {
         assert!(!out.contains("core-rules"), "core-rules must be excluded from boot brief: {out}");
         assert!(!out.contains("demo-old"), "archived doc must be excluded: {out}");
         assert!(!out.contains("demo-ref"), "reference doc must be excluded: {out}");
+    }
+
+    #[test]
+    fn resolve_role_path_rejects_parent_dir_escape() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let vault = std::env::temp_dir().join(format!("pctx_role_dotdot_{nanos}"));
+        let role_dir = vault.join("01_projects/demo/roles/dev");
+        fs::create_dir_all(&role_dir).unwrap();
+
+        let err = resolve_role_path(&vault, "demo", "dev", "01_projects/demo/roles/dev/../../other.md")
+            .unwrap_err();
+        assert!(matches!(err, PctxError::PathEscape(_)), "unexpected err: {err}");
+
+        let ok = resolve_role_path(&vault, "demo", "dev", "01_projects/demo/roles/dev/handoff.md");
+        assert!(ok.is_ok());
+
+        let _ = fs::remove_dir_all(&vault);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_role_path_rejects_symlink_escape() {
+        use std::os::unix::fs::symlink;
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let vault = std::env::temp_dir().join(format!("pctx_role_sym_{nanos}"));
+        let role_dir = vault.join("01_projects/demo/roles/dev");
+        fs::create_dir_all(&role_dir).unwrap();
+        let outside = vault.join("01_projects/demo/secret.md");
+        fs::write(&outside, "secret").unwrap();
+        symlink(&outside, role_dir.join("escape.md")).unwrap();
+
+        let err = resolve_role_path(&vault, "demo", "dev", "01_projects/demo/roles/dev/escape.md")
+            .unwrap_err();
+        assert!(matches!(err, PctxError::PathEscape(_)), "unexpected err: {err}");
+
+        let _ = fs::remove_dir_all(&vault);
     }
 }
