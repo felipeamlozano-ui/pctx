@@ -38,6 +38,7 @@ pub struct AppSnapshot {
     pub models: Vec<ModelEntry>,
     pub runtime: Option<RuntimeSnapshot>,
     pub swarm_sessions: Vec<Value>,
+    pub blackboard: Vec<Value>,
     pub recipes: Vec<Value>,
     pub last_error: Option<String>,
 }
@@ -303,6 +304,12 @@ pub fn fetch_snapshot() -> AppSnapshot {
     if let Ok(sw) = get_json("/api/swarm/sessions") {
         if let Some(arr) = sw["sessions"].as_array() {
             snap.swarm_sessions = arr.clone();
+        }
+    }
+
+    if let Ok(bb) = get_json("/api/swarm/blackboard") {
+        if let Some(arr) = bb["entries"].as_array() {
+            snap.blackboard = arr.clone();
         }
     }
 

@@ -14,8 +14,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 use theme::{
     card, install_theme, ios_toggle, load_brand_icon, paint_backdrop, pill_button, row_divider,
-    seg_tab, segmented_bar, status_pill, Palette,
+    seg_tab, segmented_bar, status_pill, Palette, ThemeKind,
 };
+use tray_icon::menu::{Menu, MenuEvent, MenuItem};
+use tray_icon::{Icon as TrayIconData, TrayIcon, TrayIconBuilder};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tab {
@@ -34,35 +36,38 @@ enum WorkerEvent {
 enum WorkerCmd {
     Refresh,
     SetPreset(String),
-    SelectWorkspace(String),
     KillSwitch(bool),
     Handoff,
     PullModel(String),
     UnloadModels,
     RunBench,
     StartDaemon,
+    RestartDaemon,
 }
 
 struct PctxApp {
     tab: Tab,
-    dark_mode: bool,
+    theme: ThemeKind,
     brand_icon: TextureHandle,
     snap: AppSnapshot,
     health_history: VecDeque<f32>,
     bench: Option<BenchSnapshot>,
     bench_running: bool,
-    new_ws_path: String,
-    show_add_ws: bool,
     feedback: Option<(String, bool, Instant)>,
     cmd_tx: Sender<WorkerCmd>,
     evt_rx: Receiver<WorkerEvent>,
     daemon_child: Option<Child>,
+    _tray: Option<TrayIcon>,
+    tray_open_id: Option<String>,
+    tray_restart_id: Option<String>,
+    tray_quit_id: Option<String>,
+    allow_quit: bool,
 }
 
 impl PctxApp {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        let dark_mode = false; // Light mode default matching LanAPP
-        install_theme(&cc.egui_ctx, &Palette::light());
+        let theme = ThemeKind::Dark; // Exact LanAPP Dark Mode by default
+        install_theme(&cc.egui_ctx, &theme.palette());
         let brand_icon = load_brand_icon(&cc.egui_ctx);
 
         let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerCmd>();
@@ -73,6 +78,9 @@ impl PctxApp {
         } else {
             api::spawn_daemon()
         };
+
+        // Build native Windows System Tray icon
+        let (tray, tray_open_id, tray_restart_id, tray_quit_id) = build_tray_icon();
 
         let ctx_clone = cc.egui_ctx.clone();
         thread::spawn(move || {
@@ -97,17 +105,6 @@ impl PctxApp {
                             }
                             WorkerCmd::SetPreset(p) => {
                                 match api::set_preset(&p) {
-                                    Ok(m) => {
-                                        let _ = evt_tx.send(WorkerEvent::Feedback(m, false));
-                                    }
-                                    Err(e) => {
-                                        let _ = evt_tx.send(WorkerEvent::Feedback(e, true));
-                                    }
-                                }
-                                let _ = evt_tx.send(WorkerEvent::Snapshot(api::fetch_snapshot()));
-                            }
-                            WorkerCmd::SelectWorkspace(path) => {
-                                match api::select_workspace(&path) {
                                     Ok(m) => {
                                         let _ = evt_tx.send(WorkerEvent::Feedback(m, false));
                                     }
@@ -161,7 +158,7 @@ impl PctxApp {
                             WorkerCmd::RunBench => {
                                 let _ = evt_tx.send(WorkerEvent::Bench(api::run_local_bench()));
                             }
-                            WorkerCmd::StartDaemon => {
+                            WorkerCmd::StartDaemon | WorkerCmd::RestartDaemon => {
                                 let _ = api::spawn_daemon();
                                 for _ in 0..16 {
                                     thread::sleep(Duration::from_millis(200));
@@ -169,6 +166,10 @@ impl PctxApp {
                                         break;
                                     }
                                 }
+                                let _ = evt_tx.send(WorkerEvent::Feedback(
+                                    "Daemon verificado".to_string(),
+                                    false,
+                                ));
                                 let _ = evt_tx.send(WorkerEvent::Snapshot(api::fetch_snapshot()));
                             }
                         }
@@ -189,30 +190,25 @@ impl PctxApp {
 
         Self {
             tab: Tab::Health,
-            dark_mode,
+            theme,
             brand_icon,
             snap: AppSnapshot::default(),
             health_history: VecDeque::with_capacity(32),
             bench: None,
             bench_running: false,
-            new_ws_path: String::new(),
-            show_add_ws: false,
             feedback: None,
             cmd_tx,
             evt_rx,
             daemon_child,
+            _tray: tray,
+            tray_open_id,
+            tray_restart_id,
+            tray_quit_id,
+            allow_quit: false,
         }
     }
 
-    fn palette(&self) -> Palette {
-        if self.dark_mode {
-            Palette::dark()
-        } else {
-            Palette::light()
-        }
-    }
-
-    fn drain_events(&mut self) {
+    fn drain_events(&mut self, ctx: &egui::Context) {
         while let Ok(evt) = self.evt_rx.try_recv() {
             match evt {
                 WorkerEvent::Snapshot(s) => {
@@ -251,25 +247,45 @@ impl PctxApp {
                 self.feedback = None;
             }
         }
+
+        // Poll System Tray menu events cleanly
+        while let Ok(event) = MenuEvent::receiver().try_recv() {
+            let id_str = event.id.0;
+            if self.tray_open_id.as_deref() == Some(id_str.as_str()) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            } else if self.tray_restart_id.as_deref() == Some(id_str.as_str()) {
+                let _ = self.cmd_tx.send(WorkerCmd::RestartDaemon);
+            } else if self.tray_quit_id.as_deref() == Some(id_str.as_str()) {
+                self.allow_quit = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        }
+
+        // Minimize to tray instead of killing app when user clicks X
+        if ctx.input(|i| i.viewport().close_requested()) && !self.allow_quit {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        }
     }
 
     fn render_topbar(&mut self, ctx: &egui::Context, ui: &mut egui::Ui, pal: &Palette) {
         card(ui, pal, 18, Margin::symmetric(14, 9), |ui| {
             ui.horizontal(|ui| {
-                // Brand (matches LanAPP left cluster)
+                // Brand cluster (matches LanAPP left)
                 ui.add(
-                    egui::Image::new(&self.brand_icon)
-                        .fit_to_exact_size(Vec2::splat(32.0)),
+                    egui::Image::new(&self.brand_icon).fit_to_exact_size(Vec2::splat(32.0)),
                 );
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 0.0;
                     ui.label(RichText::new("pctx v4").size(14.5).strong().color(pal.text));
-                    ui.label(RichText::new("Control Center").size(10.5).color(pal.muted));
+                    ui.label(RichText::new("Global Control").size(10.5).color(pal.muted));
                 });
 
                 ui.add_space(18.0);
 
-                // Segmented navigation (matches LanAPP center pill track)
+                // Segmented navigation (matches LanAPP center)
                 egui::Frame::new()
                     .fill(pal.seg_track)
                     .stroke(Stroke::new(1.0_f32, pal.border))
@@ -293,16 +309,9 @@ impl PctxApp {
                         });
                     });
 
-                // Right action pills (matches LanAPP right cluster)
+                // Right action cluster (Global mode + Multi-theme picker + Status)
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
-
-                    let theme_lbl = if self.dark_mode { "Claro" } else { "Escuro" };
-                    if pill_button(ui, theme_lbl, None, pal).clicked() {
-                        self.dark_mode = !self.dark_mode;
-                        let new_pal = self.palette();
-                        install_theme(ctx, &new_pal);
-                    }
 
                     if self.snap.online {
                         status_pill(ui, "Online", pal.accent_green, pal);
@@ -313,71 +322,34 @@ impl PctxApp {
                         status_pill(ui, "Offline", pal.accent_amber, pal);
                     }
 
-                    if pill_button(ui, "+", None, pal).clicked() {
-                        self.show_add_ws = !self.show_add_ws;
-                    }
-
-                    let current_name = self
-                        .snap
-                        .workspaces
-                        .iter()
-                        .find(|w| w.path == self.snap.workspace)
-                        .map(|w| w.name.clone())
-                        .unwrap_or_else(|| {
-                            if self.snap.workspace.is_empty() {
-                                "workspace".to_string()
-                            } else {
-                                short_folder_name(&self.snap.workspace)
-                            }
-                        });
-
-                    egui::ComboBox::from_id_salt("ws_combo")
-                        .selected_text(RichText::new(current_name).size(12.0).color(pal.text))
-                        .width(120.0)
+                    // Multi-theme selector dropdown
+                    egui::ComboBox::from_id_salt("theme_combo")
+                        .selected_text(
+                            RichText::new(self.theme.label())
+                                .size(11.8)
+                                .color(pal.text),
+                        )
+                        .width(86.0)
                         .show_ui(ui, |ui| {
-                            for w in &self.snap.workspaces {
-                                let selected = w.path == self.snap.workspace;
+                            for kind in ThemeKind::ALL {
+                                let selected = self.theme == kind;
                                 if ui
                                     .selectable_label(
                                         selected,
-                                        RichText::new(&w.name).color(pal.text),
+                                        RichText::new(kind.label()).color(pal.text),
                                     )
                                     .clicked()
                                 {
-                                    let _ = self
-                                        .cmd_tx
-                                        .send(WorkerCmd::SelectWorkspace(w.path.clone()));
+                                    self.theme = kind;
+                                    install_theme(ctx, &kind.palette());
                                 }
                             }
                         });
+
+                    status_pill(ui, "Global", pal.accent_blue, pal);
                 });
             });
         });
-
-        if self.show_add_ws {
-            ui.add_space(6.0);
-            card(ui, pal, 16, Margin::symmetric(16, 12), |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Pasta do projeto:").size(12.5).color(pal.muted));
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.new_ws_path)
-                            .hint_text(r"C:\caminho\do\projeto")
-                            .desired_width(480.0),
-                    );
-                    if pill_button(ui, "Usar", Some(pal.accent_green), pal).clicked()
-                        && !self.new_ws_path.trim().is_empty()
-                    {
-                        let p = self.new_ws_path.trim().to_string();
-                        self.new_ws_path.clear();
-                        self.show_add_ws = false;
-                        let _ = self.cmd_tx.send(WorkerCmd::SelectWorkspace(p));
-                    }
-                    if pill_button(ui, "Fechar", None, pal).clicked() {
-                        self.show_add_ws = false;
-                    }
-                });
-            });
-        }
     }
 
     fn render_health_tab(&mut self, ui: &mut egui::Ui, pal: &Palette) {
@@ -393,7 +365,6 @@ impl PctxApp {
             pal.accent_red
         };
 
-        // Top row: 2 equal full-width cards (NO empty gap!)
         ui.columns(2, |cols| {
             card(&mut cols[0], pal, 18, Margin::same(18), |ui| {
                 ui.horizontal(|ui| {
@@ -420,7 +391,7 @@ impl PctxApp {
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 6.0;
                         ui.label(
-                            RichText::new("Saúde da Sessão")
+                            RichText::new("Saúde Global")
                                 .size(15.0)
                                 .strong()
                                 .color(pal.text),
@@ -434,11 +405,17 @@ impl PctxApp {
                             } else {
                                 "Aguardando daemon...".to_string()
                             })
-                            .size(11.8)
+                            .size(11.6)
                             .color(pal.muted),
                         );
                         ui.add_space(4.0);
-                        metric_kv(ui, "Economia", &format!("{:.1}%", s.tokens_saved_pct), pal.accent_green, pal);
+                        metric_kv(
+                            ui,
+                            "Economia",
+                            &format!("{:.1}%", s.tokens_saved_pct),
+                            pal.accent_green,
+                            pal,
+                        );
                         metric_kv(ui, "Execuções", &format!("{}", s.runs_count), pal.text, pal);
                         metric_kv(
                             ui,
@@ -468,20 +445,18 @@ impl PctxApp {
             });
         });
 
-        // Main LanAPP-style unified settings card
         card(ui, pal, 18, Margin::same(18), |ui| {
-            // Preset segmented bar
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 1.0;
                     ui.label(
-                        RichText::new("Preset de Política")
+                        RichText::new("Preset de Política Global")
                             .size(13.5)
                             .strong()
                             .color(pal.text),
                     );
                     ui.label(
-                        RichText::new("Comportamento automático aplicado em .pctx/policy.toml")
+                        RichText::new("Aplica automaticamente em ~/.pctx / daemon sem configurar pasta")
                             .size(11.2)
                             .color(pal.muted),
                     );
@@ -518,7 +493,7 @@ impl PctxApp {
             metric_bar_row(
                 ui,
                 "Saturação de Contexto (p_tok)",
-                "Percentual do orçamento de tokens ocupado na sessão atual",
+                "Percentual do orçamento de tokens ocupado",
                 &format!("{:.2}%", s.p_tok * 100.0),
                 s.p_tok,
                 pal.accent_blue,
@@ -528,7 +503,7 @@ impl PctxApp {
             metric_bar_row(
                 ui,
                 "Risco de Degradação (risk_h)",
-                "Probabilidade estimada de perda de qualidade por tamanho",
+                "Probabilidade estimada de perda de qualidade",
                 &format!("{:.3}%", s.risk_h * 100.0),
                 s.risk_h,
                 pal.accent_green,
@@ -538,7 +513,7 @@ impl PctxApp {
             metric_bar_row(
                 ui,
                 "Drift Semântico (d_drift)",
-                "Desvio de foco em relação ao objetivo original",
+                "Desvio em relação ao objetivo original",
                 &format!("{:.3}", s.d_drift),
                 s.d_drift,
                 pal.accent_indigo,
@@ -556,7 +531,7 @@ impl PctxApp {
                 ui,
                 "Economia de Contexto",
                 &format!(
-                    "{} economizados · {} enviados ao modelo",
+                    "{} economizados · {} enviados",
                     fmt_bytes(saved_bytes),
                     fmt_bytes(s.total_sent_bytes)
                 ),
@@ -567,18 +542,17 @@ impl PctxApp {
             );
             row_divider(ui, pal);
 
-            // Real Apple-style green toggle switch for Guards!
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 1.0;
                     ui.label(
-                        RichText::new("Guards em tempo real")
+                        RichText::new("Guards em tempo real (System Tray ativo)")
                             .size(12.8)
                             .strong()
                             .color(pal.text),
                     );
                     ui.label(
-                        RichText::new("Protege leituras, comandos e navegador contra excesso de tokens")
+                        RichText::new("Fechar a janela mantém o pctx rodando na bandeja do sistema")
                             .size(11.0)
                             .color(pal.muted),
                     );
@@ -597,15 +571,15 @@ impl PctxApp {
         let p = &self.snap.policy;
         card(ui, pal, 18, Margin::same(18), |ui| {
             ui.label(
-                RichText::new("Política Ativa (.pctx/policy.toml)")
+                RichText::new("Política Global Ativa")
                     .size(14.5)
                     .strong()
                     .color(pal.text),
             );
             ui.label(
-                RichText::new(format!("Workspace: {}", self.snap.workspace))
+                RichText::new(format!("Escopo ativo: {}", self.snap.workspace))
                     .monospace()
-                    .size(11.2)
+                    .size(11.0)
                     .color(pal.muted),
             );
             ui.add_space(6.0);
@@ -684,9 +658,12 @@ impl PctxApp {
                     .collect::<Vec<_>>()
                     .join(", ");
                     ui.label(
-                        RichText::new(format!("Perfil: {} · {} cores · {}", p.profile, p.cpu_cores, simd))
-                            .size(11.8)
-                            .color(pal.accent_rust),
+                        RichText::new(format!(
+                            "Perfil: {} · {} cores · {}",
+                            p.profile, p.cpu_cores, simd
+                        ))
+                        .size(11.8)
+                        .color(pal.accent_rust),
                     );
                     ui.label(RichText::new(format!("GPU: {}", p.gpu_name)).size(11.4).color(pal.muted));
                     ui.add_space(4.0);
@@ -694,7 +671,11 @@ impl PctxApp {
                         ui,
                         "RAM em uso",
                         "Memória física do sistema",
-                        &format!("{:.1}/{:.1} GB", used_mb as f32 / 1024.0, p.total_ram_mb as f32 / 1024.0),
+                        &format!(
+                            "{:.1}/{:.1} GB",
+                            used_mb as f32 / 1024.0,
+                            p.total_ram_mb as f32 / 1024.0
+                        ),
                         ram_ratio,
                         pal.accent_indigo,
                         pal,
@@ -708,7 +689,11 @@ impl PctxApp {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Bench 2D (Model2Vec)").size(14.0).strong().color(pal.text));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let lbl = if self.bench_running { "Rodando..." } else { "Rodar Bench" };
+                        let lbl = if self.bench_running {
+                            "Rodando..."
+                        } else {
+                            "Rodar Bench"
+                        };
                         if pill_button(ui, lbl, Some(pal.accent_green), pal).clicked()
                             && !self.bench_running
                         {
@@ -817,34 +802,117 @@ impl PctxApp {
                 row_divider(ui, pal);
                 if self.snap.swarm_sessions.is_empty() {
                     ui.label(
-                        RichText::new("Nenhuma sessão Swarm ativa neste workspace.")
+                        RichText::new("Nenhuma sessão Swarm ativa.")
                             .size(12.0)
                             .color(pal.muted),
                     );
                 } else {
-                    for s in &self.snap.swarm_sessions {
-                        ui.label(RichText::new(s.to_string()).monospace().size(11.0).color(pal.text));
+                    for sess in &self.snap.swarm_sessions {
+                        let id = sess["session_id"]
+                            .as_str()
+                            .or_else(|| sess["id"].as_str())
+                            .unwrap_or("sessao");
+                        ui.label(RichText::new(id).size(13.0).strong().color(pal.accent_rust));
+                        if let Some(tasks) = sess["tasks"].as_array() {
+                            for t in tasks {
+                                let tid = t["id"].as_str().unwrap_or("task");
+                                let role = t["role"].as_str().unwrap_or("worker");
+                                let status = t["status"].as_str().unwrap_or("pending");
+                                let col = match status {
+                                    "done" | "completed" => pal.accent_green,
+                                    "ready" | "running" => pal.accent_blue,
+                                    _ => pal.muted,
+                                };
+                                ui.horizontal(|ui| {
+                                    status_pill(ui, status, col, pal);
+                                    ui.label(RichText::new(tid).monospace().size(11.6).color(pal.text));
+                                    ui.label(RichText::new(format!("({role})")).size(11.0).color(pal.muted));
+                                });
+                            }
+                        }
+                        ui.add_space(4.0);
                     }
                 }
             });
+
             card(&mut cols[1], pal, 18, Margin::same(18), |ui| {
                 ui.label(RichText::new("Receitas de Browser").size(14.0).strong().color(pal.text));
                 row_divider(ui, pal);
                 if self.snap.recipes.is_empty() {
                     ui.label(
-                        RichText::new("Nenhuma receita salva neste workspace.")
+                        RichText::new("Nenhuma receita salva.")
                             .size(12.0)
                             .color(pal.muted),
                     );
                 } else {
                     for r in &self.snap.recipes {
                         let name = r["name"].as_str().unwrap_or("receita");
-                        ui.label(RichText::new(name).monospace().size(12.0).color(pal.text));
+                        let url = r["url_pattern"].as_str().unwrap_or("—");
+                        ui.horizontal(|ui| {
+                            status_pill(ui, "RECIPE", pal.accent_blue, pal);
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 0.0;
+                                ui.label(RichText::new(name).size(12.4).strong().color(pal.text));
+                                ui.label(RichText::new(url).monospace().size(10.8).color(pal.muted));
+                            });
+                        });
                     }
                 }
             });
         });
+
+        card(ui, pal, 18, Margin::same(18), |ui| {
+            ui.label(
+                RichText::new("Blackboard Compartilhado (memory.redb)")
+                    .size(14.0)
+                    .strong()
+                    .color(pal.text),
+            );
+            row_divider(ui, pal);
+            if self.snap.blackboard.is_empty() {
+                ui.label(
+                    RichText::new("Nenhuma entrada publicada no blackboard (lock redb corrigido).")
+                        .size(11.8)
+                        .color(pal.muted),
+                );
+            } else {
+                for e in self.snap.blackboard.iter().rev().take(12) {
+                    let key = e["key"].as_str().unwrap_or("key");
+                    let val = e["value"].as_str().unwrap_or("");
+                    let ns = e["namespace"].as_str().unwrap_or("default");
+                    ui.horizontal(|ui| {
+                        status_pill(ui, ns, pal.accent_indigo, pal);
+                        ui.label(RichText::new(key).monospace().size(11.6).strong().color(pal.text));
+                        ui.label(RichText::new(val).size(11.2).color(pal.muted));
+                    });
+                }
+            }
+        });
     }
+}
+
+fn build_tray_icon() -> (Option<TrayIcon>, Option<String>, Option<String>, Option<String>) {
+    let rgba = include_bytes!("../assets/icon_64.rgba").to_vec();
+    let Ok(icon) = TrayIconData::from_rgba(rgba, 64, 64) else {
+        return (None, None, None, None);
+    };
+    let menu = Menu::new();
+    let open_item = MenuItem::new("Abrir Control Center", true, None);
+    let restart_item = MenuItem::new("Reiniciar Daemon", true, None);
+    let quit_item = MenuItem::new("Sair", true, None);
+    let open_id = open_item.id().0.clone();
+    let restart_id = restart_item.id().0.clone();
+    let quit_id = quit_item.id().0.clone();
+    let _ = menu.append(&open_item);
+    let _ = menu.append(&restart_item);
+    let _ = menu.append(&quit_item);
+    let tray = TrayIconBuilder::new()
+        .with_menu(Box::new(menu))
+        .with_tooltip("pctx v4 Control Center")
+        .with_icon(icon)
+        .build()
+        .ok();
+    (tray, Some(open_id), Some(restart_id), Some(quit_id))
 }
 
 fn metric_kv(ui: &mut egui::Ui, label: &str, value: &str, col: egui::Color32, pal: &Palette) {
@@ -864,19 +932,10 @@ fn fmt_bytes(b: u64) -> String {
     }
 }
 
-fn short_folder_name(path: &str) -> String {
-    path.trim_end_matches(['\\', '/'])
-        .rsplit(['\\', '/'])
-        .next()
-        .filter(|s| !s.is_empty())
-        .unwrap_or(path)
-        .to_string()
-}
-
 impl eframe::App for PctxApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.drain_events();
-        let pal = self.palette();
+        self.drain_events(ctx);
+        let pal = self.theme.palette();
 
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
@@ -902,7 +961,11 @@ impl eframe::App for PctxApp {
                 );
 
                 if let Some((msg, is_err, _)) = &self.feedback {
-                    let col = if *is_err { pal.accent_red } else { pal.accent_green };
+                    let col = if *is_err {
+                        pal.accent_red
+                    } else {
+                        pal.accent_green
+                    };
                     let toast_rect = Rect::from_min_size(
                         egui::Pos2::new(full_rect.left() + 18.0, full_rect.bottom() - 42.0),
                         Vec2::new(420.0, 30.0),
