@@ -98,10 +98,12 @@ fn is_too_generic_symbol(name: &str) -> bool {
     )
 }
 
+type EdgeKey = (String, Option<String>, String, Option<String>, EdgeKind);
+type SymbolIndexEntry<'a> = (&'a str, &'a str, Option<&'a str>);
+
 pub fn resolve_workspace_edges(files: &HashMap<String, FileGraphData>) -> Vec<ResolvedEdge> {
     let mut edges: Vec<ResolvedEdge> = Vec::new();
-    let mut seen: HashSet<(String, Option<String>, String, Option<String>, EdgeKind)> =
-        HashSet::new();
+    let mut seen: HashSet<EdgeKey> = HashSet::new();
 
     // Normalized lookup path -> canonical key in `files`.
     let norm_to_path: HashMap<String, String> = files
@@ -110,7 +112,7 @@ pub fn resolve_workspace_edges(files: &HashMap<String, FileGraphData>) -> Vec<Re
         .collect();
 
     // Symbol name -> list of (file_path, qualified_name, container).
-    let mut sym_index: HashMap<String, Vec<(&str, &str, Option<&str>)>> = HashMap::new();
+    let mut sym_index: HashMap<String, Vec<SymbolIndexEntry<'_>>> = HashMap::new();
     for (p, data) in files {
         for def in &data.definitions {
             sym_index.entry(def.name.clone()).or_default().push((

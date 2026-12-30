@@ -252,7 +252,7 @@ pub fn run_quota_audit(last: usize, json: bool) -> Result<()> {
         entries.push((mtime, id, transcript));
     }
 
-    entries.sort_by(|a, b| b.0.cmp(&a.0));
+    entries.sort_by_key(|entry| std::cmp::Reverse(entry.0));
     entries.truncate(last.max(1));
 
     let sessions: Vec<SessionQuota> = entries
@@ -265,8 +265,8 @@ pub fn run_quota_audit(last: usize, json: bool) -> Result<()> {
         println!("{out}");
     } else {
         println!(
-            "{:<10} {:>5} {:>9} {:>9} {:>7} {:>5} {:>6} {:<20} {}",
-            "SESSION", "CALLS", "PEAK_CTX", "OUT_TOK", "CACHE%", "ERRS", "DENY", "MODEL", "FLAGS"
+            "{:<10} {:>5} {:>9} {:>9} {:>7} {:>5} {:>6} {:<20} FLAGS",
+            "SESSION", "CALLS", "PEAK_CTX", "OUT_TOK", "CACHE%", "ERRS", "DENY", "MODEL"
         );
         for s in &sessions {
             let flags = if s.bottlenecks.is_empty() {

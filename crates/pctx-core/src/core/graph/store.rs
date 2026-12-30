@@ -431,6 +431,8 @@ pub fn query_callees(conn: &Connection, symbol: &str, limit: usize) -> Result<Ve
     Ok(rows.flatten().collect())
 }
 
+type ImpactEdgeKey = (String, Option<String>, String, Option<String>, usize);
+
 pub fn query_impact(
     conn: &Connection,
     seeds: &[String],
@@ -441,8 +443,7 @@ pub fn query_impact(
     let mut visited: HashSet<String> = HashSet::new();
     let mut queue: VecDeque<(String, usize)> = VecDeque::new();
     let mut out: Vec<ResolvedEdge> = Vec::new();
-    let mut seen_edges: HashSet<(String, Option<String>, String, Option<String>, usize)> =
-        HashSet::new();
+    let mut seen_edges: HashSet<ImpactEdgeKey> = HashSet::new();
 
     for seed in seeds {
         if !seed.is_empty() && visited.insert(seed.clone()) {
