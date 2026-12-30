@@ -1125,6 +1125,7 @@ dependencies = [
  "goblin",
  "ignore",
  "insta",
+ "pctx-browser",
  "petgraph",
  "proptest",
  "pulldown-cmark",

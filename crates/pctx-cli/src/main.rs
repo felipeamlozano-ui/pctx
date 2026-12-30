@@ -56,7 +56,7 @@ enum Command {
         lines: usize,
     },
     ServeMcp {
-        #[arg(long, default_value = "minimal")]
+        #[arg(long, default_value = "v4")]
         profile: String,
     },
     Hook {
@@ -164,6 +164,19 @@ enum Command {
     Browser {
         #[command(subcommand)]
         sub: BrowserCommand,
+    },
+    Sidecar {
+        #[command(subcommand)]
+        sub: SidecarCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum SidecarCommand {
+    Status,
+    Pull {
+        #[arg(long)]
+        model: Option<String>,
     },
 }
 
@@ -640,6 +653,87 @@ fn main() {
                 println!("{}", serde_json::to_string_pretty(&snap).expect("json"));
             }
         },
+        Command::Sidecar { sub } => {
+            let rec = pctx_sidecar::probe::probe_system();
+            let dir = pctx_sidecar::models::models_dir();
+            match sub {
+                SidecarCommand::Status => {
+                    println!("profile    : {}", rec.profile);
+                    println!("models_dir : {}", dir.display());
+                    println!(
+                        "{:<24} {:<10} {:>10}  SHA-256",
+                        "MODEL", "STATE", "SIZE(MB)"
+                    );
+                    for st in pctx_sidecar::models::list_model_status(&rec) {
+                        match st {
+                            pctx_sidecar::models::ModelStatus::Installed {
+                                id,
+                                bytes,
+                                sha256_ok,
+                                ..
+                            } => {
+                                let mb = bytes as f64 / (1024.0 * 1024.0);
+                                let sha = if sha256_ok { "ok" } else { "mismatch" };
+                                println!("{id:<24} {:<10} {mb:>10.2}  {sha}", "Installed");
+                            }
+                            pctx_sidecar::models::ModelStatus::Corrupted { id, bytes, .. } => {
+                                let mb = bytes as f64 / (1024.0 * 1024.0);
+                                println!("{id:<24} {:<10} {mb:>10.2}  corrupted", "Corrupted");
+                            }
+                            pctx_sidecar::models::ModelStatus::Missing { id, .. } => {
+                                println!("{id:<24} {:<10} {:>10}  -", "Missing", "-");
+                            }
+                        }
+                    }
+                }
+                SidecarCommand::Pull { model } => {
+                    if let Some(id) = model {
+                        let Some(spec) = pctx_sidecar::models::find_model_spec(&id) else {
+                            eprintln!("pctx sidecar error: unknown model '{id}'");
+                            std::process::exit(1);
+                        };
+                        match pctx_sidecar::models::pull_model(&spec, &dir) {
+                            Ok(st) => {
+                                println!("{}", serde_json::to_string_pretty(&st).expect("json"));
+                            }
+                            Err(e) => {
+                                eprintln!("pctx sidecar pull error: {e}");
+                                std::process::exit(1);
+                            }
+                        }
+                    } else {
+                        let results = pctx_sidecar::models::pull_recommended(&rec, &dir);
+                        let mut failed = false;
+                        for res in results {
+                            match res {
+                                Ok(pctx_sidecar::models::ModelStatus::Installed {
+                                    id,
+                                    path,
+                                    bytes,
+                                    ..
+                                }) => {
+                                    let mb = bytes as f64 / (1024.0 * 1024.0);
+                                    println!(
+                                        "pulled {id} -> {} ({mb:.2} MB, sha256 ok)",
+                                        path.display()
+                                    );
+                                }
+                                Ok(other) => {
+                                    println!("{other:?}");
+                                }
+                                Err(e) => {
+                                    eprintln!("pctx sidecar pull error: {e}");
+                                    failed = true;
+                                }
+                            }
+                        }
+                        if failed {
+                            std::process::exit(1);
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -665,7 +759,7 @@ fn merge_mcp_config(existing_raw: &str, bin_path: &Path, _rules_path: &Path) -> 
             "args": [
                 "serve-mcp",
                 "--profile",
-                "minimal"
+                "v4"
             ]
         }),
     );
@@ -833,7 +927,7 @@ fn run_setup(rules_dir: &Path, auto_rule: bool, host: &str) {
             fs::create_dir_all(parent).expect("create rules doc parent dir");
         }
         let existing = fs::read_to_string(doc_path).unwrap_or_default();
-        let block = "<!-- pctx:auto-start -->\nUse `pctx` (`pctx_recall` / `pctx_board` / `pctx_handoff`), pass `Model=\"Gemini Helium (Low)\"` to browser/light workers, and respect `read-guard`/`browser-guard`/`cmd-guard` hints.\n<!-- pctx:auto-end -->\n";
+        let block = "<!-- pctx:auto-start -->\nUse `pctx` v4 (`pctx_code` / `pctx_swarm` / `pctx_browser` / `pctx_vault` / `pctx_skill` / `pctx_handoff` / `pctx_log` / `pctx_policy`), pass `Model=\"Gemini Helium (Low)\"` to browser/light workers, and respect active policy guardrails (`pctx policy status`).\n<!-- pctx:auto-end -->\n";
         if !existing.contains("<!-- pctx:auto-start -->") {
             let updated = if existing.is_empty() {
                 block.to_string()
@@ -1022,7 +1116,7 @@ mod tests {
         let v: Value = serde_json::from_str(&out).unwrap();
         assert!(v["mcpServers"]["context7"].is_object());
         assert_eq!(v["mcpServers"]["pctx"]["args"][0], "serve-mcp");
-        assert_eq!(v["mcpServers"]["pctx"]["args"][2], "minimal");
+        assert_eq!(v["mcpServers"]["pctx"]["args"][2], "v4");
     }
 
     #[test]

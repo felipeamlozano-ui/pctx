@@ -13,6 +13,7 @@ blake3.workspace = true
 dashmap.workspace = true
 goblin.workspace = true
 ignore.workspace = true
+pctx-browser = { path = "../pctx-browser" }
 petgraph.workspace = true
 pulldown-cmark.workspace = true
 rayon.workspace = true

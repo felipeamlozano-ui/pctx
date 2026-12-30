@@ -3,6 +3,7 @@ use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use pctx_browser::{CdpConfig, CdpTransport, Playbook, PlaybookRunner, WsCdpTransport};
 use rusqlite::params;
 use serde_json::{json, Value};
 
@@ -117,7 +118,7 @@ pub fn tool_schemas(profile: McpProfile) -> Value {
         return json!([
             {"name":"pctx_code","description":"Recall,skeleton,expand,graph.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["recall","skeleton","expand","callers","callees","impact","tests"]},"workspace":s,"query":s,"target":s,"path":s,"start_line":i,"max_lines":i},"required":["action"]}},
             {"name":"pctx_swarm","description":"Swarm & blackboard.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["plan","slice","publish","sync","merge","status"]},"workspace":s,"key":s,"value":s,"since_seq":i,"namespace":s},"required":["action"]}},
-            {"name":"pctx_browser","description":"DOM inspect,playbook,recipe.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["inspect","run_playbook","run_recipe","save_recipe"]},"workspace":s,"url":s,"recipe":s,"max_tokens":i},"required":["action"]}},
+            {"name":"pctx_browser","description":"DOM inspect,playbook,recipe.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["inspect","run_playbook","run_recipe","save_recipe"]},"workspace":s,"url":s,"cdp_url":s,"playbook":{"type":"object"},"recipe":s,"max_tokens":i},"required":["action"]}},
             {"name":"pctx_vault","description":"Board,tasks,brief,checkpoint,remember.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["board","task_update","brief","checkpoint","remember"]},"workspace":s,"role":s,"task_id":s,"done":b,"summary":s},"required":["action","workspace"]}},
             {"name":"pctx_skill","description":"Match/get vault skill.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["match","get"]},"workspace":s,"prompt":s,"id":s,"full":b},"required":["action","workspace"]}},
             {"name":"pctx_handoff","description":"Health(N*) & handoff.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["health","compile"]},"workspace":s,"next_step":s,"max_tokens":i,"t_used":i}}},
@@ -1332,19 +1333,160 @@ pub fn dispatch_tool(name: &str, args: &Value, default_ws: &Path, rules_dir: &Pa
                         Err(e) => text_result(&format!("error: {e}")),
                     }
                 }
-                "inspect" | "run_playbook" => text_result(
-                    &json!({
-                        "ok": true,
-                        "action": action,
-                        "workspace": ws.display().to_string(),
-                        "url": args.get("url").cloned().unwrap_or(Value::Null),
-                        "recipe": args.get("recipe").cloned().unwrap_or(Value::Null),
-                        "max_tokens": args.get("max_tokens").and_then(Value::as_u64).unwrap_or(800),
-                        "status": "no_cdp_endpoint",
-                        "note": "No live CDP endpoint attached; attach pctx-browser CDP runner to execute."
-                    })
-                    .to_string(),
-                ),
+                "inspect" => {
+                    let mut cfg = CdpConfig::from_env();
+                    if let Some(cdp_url) = args
+                        .get("cdp_url")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        cfg.cdp_url = cdp_url.to_string();
+                    }
+                    let max_tokens = args
+                        .get("max_tokens")
+                        .and_then(Value::as_u64)
+                        .map(|n| n as usize)
+                        .unwrap_or_else(|| {
+                            Policy::load_for_workspace(&ws)
+                                .budgets
+                                .browser_snapshot_max_tokens
+                        });
+                    let mut transport = match WsCdpTransport::from_config(&cfg) {
+                        Ok(t) => t,
+                        Err(err) => {
+                            return text_result(
+                                &json!({
+                                    "ok": false,
+                                    "status": "cdp_unavailable",
+                                    "cdp_url": cfg.cdp_url,
+                                    "error": err.to_string()
+                                })
+                                .to_string(),
+                            );
+                        }
+                    };
+                    if let Some(url) = args
+                        .get("url")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        if let Err(err) = transport.navigate(url) {
+                            return text_result(
+                                &json!({
+                                    "ok": false,
+                                    "status": "cdp_error",
+                                    "cdp_url": cfg.cdp_url,
+                                    "error": err.to_string()
+                                })
+                                .to_string(),
+                            );
+                        }
+                    }
+                    let nodes = match transport.get_ax_tree() {
+                        Ok(n) => n,
+                        Err(err) => {
+                            return text_result(
+                                &json!({
+                                    "ok": false,
+                                    "status": "cdp_error",
+                                    "cdp_url": cfg.cdp_url,
+                                    "error": err.to_string()
+                                })
+                                .to_string(),
+                            );
+                        }
+                    };
+                    let url = transport.current_url();
+                    let title = transport.current_title();
+                    let snapshot = pctx_browser::pruner::prune_ax_tree(
+                        &nodes,
+                        url.as_deref(),
+                        title.as_deref(),
+                        max_tokens,
+                    );
+                    text_result(
+                        &json!({
+                            "ok": true,
+                            "action": "inspect",
+                            "cdp_url": cfg.cdp_url,
+                            "snapshot": snapshot
+                        })
+                        .to_string(),
+                    )
+                }
+                "run_playbook" => {
+                    let playbook_val = if let Some(pb) = args.get("playbook") {
+                        pb.clone()
+                    } else if args.get("steps").is_some() {
+                        args.clone()
+                    } else {
+                        return text_result(
+                            &json!({
+                                "ok": false,
+                                "status": "invalid_playbook",
+                                "error": "pctx_browser run_playbook requires a 'playbook' object with 'name' and 'steps'"
+                            })
+                            .to_string(),
+                        );
+                    };
+                    let playbook: Playbook = match serde_json::from_value(playbook_val) {
+                        Ok(pb) => pb,
+                        Err(err) => {
+                            return text_result(
+                                &json!({
+                                    "ok": false,
+                                    "status": "invalid_playbook",
+                                    "error": err.to_string()
+                                })
+                                .to_string(),
+                            );
+                        }
+                    };
+                    let mut cfg = CdpConfig::from_env();
+                    if let Some(cdp_url) = args
+                        .get("cdp_url")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        cfg.cdp_url = cdp_url.to_string();
+                    }
+                    let max_tokens = args
+                        .get("max_tokens")
+                        .and_then(Value::as_u64)
+                        .map(|n| n as usize)
+                        .unwrap_or_else(|| {
+                            Policy::load_for_workspace(&ws)
+                                .budgets
+                                .browser_snapshot_max_tokens
+                        });
+                    let mut transport = match WsCdpTransport::from_config(&cfg) {
+                        Ok(t) => t,
+                        Err(err) => {
+                            return text_result(
+                                &json!({
+                                    "ok": false,
+                                    "status": "cdp_unavailable",
+                                    "cdp_url": cfg.cdp_url,
+                                    "error": err.to_string()
+                                })
+                                .to_string(),
+                            );
+                        }
+                    };
+                    let runner = PlaybookRunner::default();
+                    let result = runner.execute(&mut transport, &playbook, max_tokens);
+                    text_result(&serde_json::to_string(&result).unwrap_or_else(|e| {
+                        json!({
+                            "ok": false,
+                            "status": "serialization_error",
+                            "error": e.to_string()
+                        })
+                        .to_string()
+                    }))
+                }
                 _ => text_result(&format!("error: unknown pctx_browser action '{action}'")),
             }
         }
@@ -1757,13 +1899,19 @@ mod tests {
 
         let br = dispatch_tool(
             "pctx_browser",
-            &json!({ "action": "inspect", "url": "https://example.com" }),
+            &json!({
+                "action": "inspect",
+                "url": "https://example.com",
+                "cdp_url": "http://127.0.0.1:1"
+            }),
             &ws,
             &rules,
         );
         let br_json: Value =
             serde_json::from_str(br["content"][0]["text"].as_str().unwrap()).unwrap();
-        assert_eq!(br_json["ok"], true);
+        assert_eq!(br_json["ok"], false);
+        assert_eq!(br_json["status"], "cdp_unavailable");
+        assert_eq!(br_json["cdp_url"], "http://127.0.0.1:1");
 
         let sw = dispatch_tool(
             "pctx_swarm",
