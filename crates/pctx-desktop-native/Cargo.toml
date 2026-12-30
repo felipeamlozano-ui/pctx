@@ -1,0 +1,22 @@
+[package]
+name = "pctx-desktop-native"
+version = "4.0.0"
+edition = "2021"
+description = "Native Rust Liquid Glass Control Center for pctx v4 (egui/eframe, zero WebView2)"
+
+[[bin]]
+name = "pctx-desktop"
+path = "src/main.rs"
+
+[dependencies]
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = { version = "2", features = ["json"] }
+
+[workspace]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
