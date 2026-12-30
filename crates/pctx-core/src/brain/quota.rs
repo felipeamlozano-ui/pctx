@@ -98,14 +98,11 @@ fn parse_session_transcript(id: &str, path: &Path) -> SessionQuota {
         };
 
         // Model tracking
-        let model = v
-            .get("model")
-            .and_then(|x| x.as_str())
-            .or_else(|| {
-                v.get("metadata")
-                    .and_then(|m| m.get("model"))
-                    .and_then(|x| x.as_str())
-            });
+        let model = v.get("model").and_then(|x| x.as_str()).or_else(|| {
+            v.get("metadata")
+                .and_then(|m| m.get("model"))
+                .and_then(|x| x.as_str())
+        });
         if let Some(m) = model {
             if !m.is_empty() {
                 *model_counts.entry(m.to_string()).or_insert(0) += 1;
@@ -128,7 +125,10 @@ fn parse_session_transcript(id: &str, path: &Path) -> SessionQuota {
                 "cacheReadTokens",
             ],
         );
-        let out = get_u64(usage, &["output_tokens", "completion_tokens", "outputTokens"]);
+        let out = get_u64(
+            usage,
+            &["output_tokens", "completion_tokens", "outputTokens"],
+        );
         let ctx = inp.saturating_add(cache);
         if inp > 0 || cache > 0 || out > 0 {
             api_calls += 1;

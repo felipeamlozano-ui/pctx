@@ -539,16 +539,20 @@ mod tests {
         assert!(table_exists(&conn, "semantic_embeddings"));
 
         let mem_title: String = conn
-            .query_row("SELECT title FROM memories_meta WHERE session_id = 's1'", [], |r| {
-                r.get(0)
-            })
+            .query_row(
+                "SELECT title FROM memories_meta WHERE session_id = 's1'",
+                [],
+                |r| r.get(0),
+            )
             .unwrap();
         assert_eq!(mem_title, "Keep v4 data");
 
         let task_text: String = conn
-            .query_row("SELECT text FROM vault_tasks WHERE task_id = 'T-1'", [], |r| {
-                r.get(0)
-            })
+            .query_row(
+                "SELECT text FROM vault_tasks WHERE task_id = 'T-1'",
+                [],
+                |r| r.get(0),
+            )
             .unwrap();
         assert_eq!(task_text, "Migrate schema cleanly");
         drop(conn);

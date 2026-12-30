@@ -8,7 +8,8 @@ use pctx_core::core::ports::{ApproxTokenizer, AstParser, CacheStore, Tokenizer};
 
 #[test]
 fn skeletonizer_reduces_rust_and_caches_by_blake3() {
-    let body = "    let mut acc = 0;\n    for i in 0..100 {\n        acc += i * 2;\n    }\n    acc\n";
+    let body =
+        "    let mut acc = 0;\n    for i in 0..100 {\n        acc += i * 2;\n    }\n    acc\n";
     let src = format!(
         "use std::collections::BTreeMap;\n\n\
          /// Important service struct\n\
@@ -46,7 +47,8 @@ fn skeletonizer_reduces_rust_and_caches_by_blake3() {
 fn skeletonizer_supports_python_ts_c_dart() {
     let skel = AstSkeletonizer::new();
 
-    let py = "import os\n\ndef process(x):\n    a = x + 1\n    b = a * 2\n    c = b + 3\n    return c\n";
+    let py =
+        "import os\n\ndef process(x):\n    a = x + 1\n    b = a * 2\n    c = b + 3\n    return c\n";
     let py_out = skel.skeletonize("python", py).expect("py");
     assert!(py_out.skeleton.contains("def process(x):"));
     assert!(py_out.skeleton.contains("# ..."));

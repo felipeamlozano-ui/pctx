@@ -103,16 +103,7 @@ pub fn sync_vault(conn: &mut Connection, vault_dir: &Path) -> Result<VaultSyncSt
         });
         let tasks = parse_tasks(&raw, &parsed.body, parsed.body_start_line);
 
-        pending_updates.push((
-            rel_path,
-            mtime,
-            size,
-            hash,
-            parsed,
-            project,
-            role,
-            tasks,
-        ));
+        pending_updates.push((rel_path, mtime, size, hash, parsed, project, role, tasks));
     }
 
     let to_remove: Vec<String> = existing
@@ -131,7 +122,10 @@ pub fn sync_vault(conn: &mut Connection, vault_dir: &Path) -> Result<VaultSyncSt
         for path in &to_remove {
             tx.execute("DELETE FROM vault_docs WHERE path = ?1", params![path])?;
             tx.execute("DELETE FROM skills_fts WHERE doc_path = ?1", params![path])?;
-            tx.execute("DELETE FROM vault_docs_fts WHERE doc_path = ?1", params![path])?;
+            tx.execute(
+                "DELETE FROM vault_docs_fts WHERE doc_path = ?1",
+                params![path],
+            )?;
         }
 
         for (path, mtime, size) in mtime_only_updates {
@@ -203,7 +197,10 @@ pub fn sync_vault(conn: &mut Connection, vault_dir: &Path) -> Result<VaultSyncSt
                 )?;
             }
 
-            tx.execute("DELETE FROM vault_docs_fts WHERE doc_path = ?1", params![path])?;
+            tx.execute(
+                "DELETE FROM vault_docs_fts WHERE doc_path = ?1",
+                params![path],
+            )?;
             tx.execute(
                 "INSERT INTO vault_docs_fts (doc_path, scope, title, summary, body)
                  VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -261,11 +258,7 @@ fn load_existing_meta(conn: &Connection) -> Result<HashMap<String, ExistingDocMe
     Ok(map)
 }
 
-fn collect_markdown_files(
-    root: &Path,
-    dir: &Path,
-    out: &mut Vec<(String, PathBuf)>,
-) -> Result<()> {
+fn collect_markdown_files(root: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>) -> Result<()> {
     let entries = fs::read_dir(dir)?;
     for entry in entries.flatten() {
         let path = entry.path();

@@ -16,14 +16,22 @@ impl Stage for ArtifactizeStage {
             return Ok(Applied::Skipped);
         };
         let bytes = fs::read(path)?;
-        let obj = Object::parse(&bytes).map_err(|e| crate::types::PctxError::Stage(e.to_string()))?;
+        let obj =
+            Object::parse(&bytes).map_err(|e| crate::types::PctxError::Stage(e.to_string()))?;
 
         match obj {
             Object::PE(pe) => {
-                intent.facts.push(Fact { key: "format".into(), value: "PE".into() });
+                intent.facts.push(Fact {
+                    key: "format".into(),
+                    value: "PE".into(),
+                });
                 intent.facts.push(Fact {
                     key: "arch".into(),
-                    value: if pe.is_64 { "x86_64".into() } else { "x86".into() },
+                    value: if pe.is_64 {
+                        "x86_64".into()
+                    } else {
+                        "x86".into()
+                    },
                 });
                 intent.facts.push(Fact {
                     key: "sections".into(),
@@ -35,10 +43,17 @@ impl Stage for ArtifactizeStage {
                 });
             }
             Object::Elf(elf) => {
-                intent.facts.push(Fact { key: "format".into(), value: "ELF".into() });
+                intent.facts.push(Fact {
+                    key: "format".into(),
+                    value: "ELF".into(),
+                });
                 intent.facts.push(Fact {
                     key: "arch".into(),
-                    value: if elf.is_64 { "64-bit".into() } else { "32-bit".into() },
+                    value: if elf.is_64 {
+                        "64-bit".into()
+                    } else {
+                        "32-bit".into()
+                    },
                 });
                 intent.facts.push(Fact {
                     key: "sections".into(),
@@ -50,7 +65,10 @@ impl Stage for ArtifactizeStage {
                 });
             }
             _ => {
-                intent.facts.push(Fact { key: "format".into(), value: "other".into() });
+                intent.facts.push(Fact {
+                    key: "format".into(),
+                    value: "other".into(),
+                });
             }
         }
         Ok(Applied::Modified)

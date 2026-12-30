@@ -222,10 +222,7 @@ pub fn find_tests_for(
         let low = p.to_ascii_lowercase();
         low.contains("test") || low.contains("spec")
     };
-    let mut tests: Vec<String> = impacted
-        .into_iter()
-        .filter(|p| is_test_path(p))
-        .collect();
+    let mut tests: Vec<String> = impacted.into_iter().filter(|p| is_test_path(p)).collect();
 
     if tests.is_empty() {
         let t = target.trim().to_ascii_lowercase();
@@ -260,9 +257,11 @@ fn resolve_seed_nodes(
         let p = &graph[idx];
         let p_low = p.to_ascii_lowercase();
         let sym_hit = files.get(p).is_some_and(|d| {
-            d.definitions
-                .iter()
-                .any(|s| lowered.iter().any(|q| s.name.to_ascii_lowercase().contains(q)))
+            d.definitions.iter().any(|s| {
+                lowered
+                    .iter()
+                    .any(|q| s.name.to_ascii_lowercase().contains(q))
+            })
         });
         if lowered.iter().any(|q| p_low.contains(q)) || sym_hit {
             out.push(idx);

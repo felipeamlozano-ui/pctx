@@ -258,10 +258,17 @@ mod tests {
         fs::write(&secret, "nope").unwrap();
 
         let err = ensure_contained(&root, &root.join("../outside/secret.txt")).unwrap_err();
-        assert!(matches!(err, PctxError::PathEscape(_)), "unexpected err: {err}");
+        assert!(
+            matches!(err, PctxError::PathEscape(_)),
+            "unexpected err: {err}"
+        );
 
-        let err_missing = ensure_contained(&root, &root.join("../outside/missing.txt")).unwrap_err();
-        assert!(matches!(err_missing, PctxError::PathEscape(_)), "unexpected err: {err_missing}");
+        let err_missing =
+            ensure_contained(&root, &root.join("../outside/missing.txt")).unwrap_err();
+        assert!(
+            matches!(err_missing, PctxError::PathEscape(_)),
+            "unexpected err: {err_missing}"
+        );
 
         let _ = fs::remove_dir_all(root.parent().unwrap());
     }
@@ -278,7 +285,10 @@ mod tests {
         symlink(&secret, &link).unwrap();
 
         let err = ensure_contained(&root, &link).unwrap_err();
-        assert!(matches!(err, PctxError::PathEscape(_)), "unexpected err: {err}");
+        assert!(
+            matches!(err, PctxError::PathEscape(_)),
+            "unexpected err: {err}"
+        );
 
         let _ = fs::remove_dir_all(root.parent().unwrap());
     }

@@ -64,7 +64,9 @@ pub fn validate_project(project: &str) -> Result<String> {
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
     {
-        return Err(PctxError::Config(format!("invalid project name: {project}")));
+        return Err(PctxError::Config(format!(
+            "invalid project name: {project}"
+        )));
     }
     Ok(clean)
 }
@@ -420,13 +422,16 @@ pub fn skill_match_for_project(
 
 pub fn skill_get(conn: &Connection, vault_dir: &Path, id_or_name: &str) -> Result<SkillMatchHit> {
     let hits = skill_match_for_project(conn, vault_dir, id_or_name, None, 1, true)?;
-    hits.into_iter().next().ok_or_else(|| {
-        PctxError::Config(format!("skill '{id_or_name}' not found in PctxVault"))
-    })
+    hits.into_iter()
+        .next()
+        .ok_or_else(|| PctxError::Config(format!("skill '{id_or_name}' not found in PctxVault")))
 }
 
 fn skill_allowed_for_project(fm_json: &str, project: Option<&str>) -> bool {
-    let Some(proj) = project.map(|p| p.trim().to_ascii_lowercase()).filter(|p| !p.is_empty()) else {
+    let Some(proj) = project
+        .map(|p| p.trim().to_ascii_lowercase())
+        .filter(|p| !p.is_empty())
+    else {
         return true;
     };
     let Ok(v) = serde_json::from_str::<serde_json::Value>(fm_json) else {
@@ -645,7 +650,10 @@ pub fn append_checkpoint_atomic(
         .map(|d| d.as_secs())
         .unwrap_or(0);
 
-    let mut block = format!("\n<!-- pctx:begin {ts} -->\n### Checkpoint ({ts})\n- **Resumo:** {}\n", summary.trim());
+    let mut block = format!(
+        "\n<!-- pctx:begin {ts} -->\n### Checkpoint ({ts})\n- **Resumo:** {}\n",
+        summary.trim()
+    );
     if let Some(ns) = next_step.filter(|s| !s.trim().is_empty()) {
         block.push_str(&format!("- **Próximo passo:** {}\n", ns.trim()));
     }
@@ -729,7 +737,13 @@ mod tests {
     fn brief_excludes_core_rules_archived_and_reference_docs() {
         let conn = Connection::open_in_memory().unwrap();
         init_schema(&conn).unwrap();
-        let insert = |path: &str, doc_id: &str, scope: &str, doc_type: &str, status: &str, prio: i64, summary: &str| {
+        let insert = |path: &str,
+                      doc_id: &str,
+                      scope: &str,
+                      doc_type: &str,
+                      status: &str,
+                      prio: i64,
+                      summary: &str| {
             conn.execute(
                 "INSERT INTO vault_docs (path, doc_id, scope, doc_type, role, status, priority, updated_at, mtime, size, blake3, frontmatter_json, summary)
                  VALUES (?1, ?2, ?3, ?4, 'orchestrator', ?5, ?6, '2026-12-27', 0, 10, 'h', '{}', ?7)",
@@ -737,16 +751,60 @@ mod tests {
             )
             .unwrap();
         };
-        insert("00_global/rules.md", "core-rules", "global", "global", "active", 1, "dup global rules");
-        insert("01_projects/demo/old.md", "demo-old", "project:demo", "project", "archived", 1, "archived note");
-        insert("01_projects/demo/ref.md", "demo-ref", "project:demo", "reference", "active", 1, "reference note");
-        insert("01_projects/demo/stack.md", "demo-stack", "project:demo", "project", "active", 2, "active stack note");
+        insert(
+            "00_global/rules.md",
+            "core-rules",
+            "global",
+            "global",
+            "active",
+            1,
+            "dup global rules",
+        );
+        insert(
+            "01_projects/demo/old.md",
+            "demo-old",
+            "project:demo",
+            "project",
+            "archived",
+            1,
+            "archived note",
+        );
+        insert(
+            "01_projects/demo/ref.md",
+            "demo-ref",
+            "project:demo",
+            "reference",
+            "active",
+            1,
+            "reference note",
+        );
+        insert(
+            "01_projects/demo/stack.md",
+            "demo-stack",
+            "project:demo",
+            "project",
+            "active",
+            2,
+            "active stack note",
+        );
 
         let out = brief_for_role_with_graphify(&conn, "demo", "orchestrator", 400, None).unwrap();
-        assert!(out.contains("demo-stack"), "expected active project doc in brief: {out}");
-        assert!(!out.contains("core-rules"), "core-rules must be excluded from boot brief: {out}");
-        assert!(!out.contains("demo-old"), "archived doc must be excluded: {out}");
-        assert!(!out.contains("demo-ref"), "reference doc must be excluded: {out}");
+        assert!(
+            out.contains("demo-stack"),
+            "expected active project doc in brief: {out}"
+        );
+        assert!(
+            !out.contains("core-rules"),
+            "core-rules must be excluded from boot brief: {out}"
+        );
+        assert!(
+            !out.contains("demo-old"),
+            "archived doc must be excluded: {out}"
+        );
+        assert!(
+            !out.contains("demo-ref"),
+            "reference doc must be excluded: {out}"
+        );
     }
 
     #[test]
@@ -759,11 +817,24 @@ mod tests {
         let role_dir = vault.join("01_projects/demo/roles/dev");
         fs::create_dir_all(&role_dir).unwrap();
 
-        let err = resolve_role_path(&vault, "demo", "dev", "01_projects/demo/roles/dev/../../other.md")
-            .unwrap_err();
-        assert!(matches!(err, PctxError::PathEscape(_)), "unexpected err: {err}");
+        let err = resolve_role_path(
+            &vault,
+            "demo",
+            "dev",
+            "01_projects/demo/roles/dev/../../other.md",
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, PctxError::PathEscape(_)),
+            "unexpected err: {err}"
+        );
 
-        let ok = resolve_role_path(&vault, "demo", "dev", "01_projects/demo/roles/dev/handoff.md");
+        let ok = resolve_role_path(
+            &vault,
+            "demo",
+            "dev",
+            "01_projects/demo/roles/dev/handoff.md",
+        );
         assert!(ok.is_ok());
 
         let _ = fs::remove_dir_all(&vault);
@@ -785,9 +856,17 @@ mod tests {
         fs::write(&outside, "secret").unwrap();
         symlink(&outside, role_dir.join("escape.md")).unwrap();
 
-        let err = resolve_role_path(&vault, "demo", "dev", "01_projects/demo/roles/dev/escape.md")
-            .unwrap_err();
-        assert!(matches!(err, PctxError::PathEscape(_)), "unexpected err: {err}");
+        let err = resolve_role_path(
+            &vault,
+            "demo",
+            "dev",
+            "01_projects/demo/roles/dev/escape.md",
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, PctxError::PathEscape(_)),
+            "unexpected err: {err}"
+        );
 
         let _ = fs::remove_dir_all(&vault);
     }

@@ -6,6 +6,4 @@ pub mod store;
 pub mod tokens;
 
 pub use indexer::{index_single_file, index_workspace, IndexStats};
-pub use store::{
-    BrainStore, MemoryHit, RecallKind, RecallResult, RememberInput, SymbolHit,
-};
+pub use store::{BrainStore, MemoryHit, RecallKind, RecallResult, RememberInput, SymbolHit};

@@ -131,18 +131,16 @@ impl PlaybookRunner {
                 PlaybookStep::WaitIdle { timeout_ms } => {
                     transport.wait_idle(timeout_ms.unwrap_or(self.default_wait_timeout_ms))
                 }
-                PlaybookStep::Fill { target, value } => try_with_cascade(
-                    step_idx,
-                    target,
-                    healed_selectors,
-                    |cand| transport.fill(cand, value),
-                ),
-                PlaybookStep::Select { target, value } => try_with_cascade(
-                    step_idx,
-                    target,
-                    healed_selectors,
-                    |cand| transport.select(cand, value),
-                ),
+                PlaybookStep::Fill { target, value } => {
+                    try_with_cascade(step_idx, target, healed_selectors, |cand| {
+                        transport.fill(cand, value)
+                    })
+                }
+                PlaybookStep::Select { target, value } => {
+                    try_with_cascade(step_idx, target, healed_selectors, |cand| {
+                        transport.select(cand, value)
+                    })
+                }
                 PlaybookStep::Click { target } => {
                     try_with_cascade(step_idx, target, healed_selectors, |cand| {
                         transport.click(cand)

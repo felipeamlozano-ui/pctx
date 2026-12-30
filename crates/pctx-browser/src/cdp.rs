@@ -75,8 +75,8 @@ pub struct CdpVersionInfo {
 
 /// Parse a raw `/json/version` JSON string into `CdpVersionInfo`.
 pub fn parse_version_response(json_str: &str) -> Result<CdpVersionInfo, CdpError> {
-    let info: CdpVersionInfo = serde_json::from_str(json_str)
-        .map_err(|e| CdpError::InvalidResponse(e.to_string()))?;
+    let info: CdpVersionInfo =
+        serde_json::from_str(json_str).map_err(|e| CdpError::InvalidResponse(e.to_string()))?;
     if info.web_socket_debugger_url.trim().is_empty() {
         return Err(CdpError::InvalidResponse(
             "missing non-empty webSocketDebuggerUrl".to_string(),

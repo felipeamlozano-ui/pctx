@@ -58,7 +58,10 @@ fn cg_01_extracts_edges_and_detects_cycles() {
     let res = query_workspace_graph(&ws.dir, &["alpha".to_string()], 2, 2560).expect("graph");
     assert_eq!(res.files_indexed, 3);
     assert!(!res.edges.is_empty());
-    assert!(!res.cycles.is_empty(), "expected cycle between alpha and beta");
+    assert!(
+        !res.cycles.is_empty(),
+        "expected cycle between alpha and beta"
+    );
 }
 
 #[test]
@@ -74,7 +77,10 @@ fn cg_02_incremental_blake3_skips_unchanged() {
     assert_eq!(first.reparsed_files, 10);
 
     let second = engine.query_subgraph(&[], 1, 2560).expect("second");
-    assert_eq!(second.reparsed_files, 0, "unchanged files should not reparse");
+    assert_eq!(
+        second.reparsed_files, 0,
+        "unchanged files should not reparse"
+    );
 
     ws.write("src/m_3.rs", "pub fn f_3_updated() {}\n");
     let third = engine.query_subgraph(&[], 1, 2560).expect("third");
@@ -139,13 +145,40 @@ fn mem_01_concurrent_put_and_delta_sync() {
 #[test]
 fn mem_02_bm25_search_and_ttl() {
     let ws = TempWs::new("mem02");
-    let _ = mem_put(&ws.dir, "w1", "shared", "auth_bug", "JWT expired in middleware", Some(1)).unwrap();
-    let _ = mem_put(&ws.dir, "w2", "shared", "db_pool", "Postgres pool max 20", None).unwrap();
-    let _ = mem_put(&ws.dir, "w3", "shared", "ui_fix", "Updated button padding", None).unwrap();
+    let _ = mem_put(
+        &ws.dir,
+        "w1",
+        "shared",
+        "auth_bug",
+        "JWT expired in middleware",
+        Some(1),
+    )
+    .unwrap();
+    let _ = mem_put(
+        &ws.dir,
+        "w2",
+        "shared",
+        "db_pool",
+        "Postgres pool max 20",
+        None,
+    )
+    .unwrap();
+    let _ = mem_put(
+        &ws.dir,
+        "w3",
+        "shared",
+        "ui_fix",
+        "Updated button padding",
+        None,
+    )
+    .unwrap();
 
     // auth_bug had ttl=1 and latest_seq=3 (3 - 1 = 2 > 1), so it should be expired.
     let expired = mem_search(&ws.dir, "JWT", Some("shared"), 5, 2048).unwrap();
-    assert!(expired.is_empty(), "expired TTL entry should be filtered out");
+    assert!(
+        expired.is_empty(),
+        "expired TTL entry should be filtered out"
+    );
 
     let active = mem_search(&ws.dir, "Postgres", Some("shared"), 5, 2048).unwrap();
     assert_eq!(active.len(), 1);
@@ -169,22 +202,25 @@ fn cg_04_sqlite_v4_persists_and_queries_callers_impact() {
     assert_eq!(res.files_indexed, 3);
 
     let db_path = ws.dir.join(".pctx").join("brain.db");
-    assert!(db_path.exists(), "expected persistent brain.db to be created");
+    assert!(
+        db_path.exists(),
+        "expected persistent brain.db to be created"
+    );
 
     let conn = rusqlite::Connection::open(&db_path).expect("open brain.db");
     let loaded = pctx_core::core::graph::store::load_all_file_graphs(&conn).expect("load graphs");
     assert_eq!(loaded.len(), 3);
 
-    let callers = pctx_core::core::graph::store::query_callers(&conn, "core_helper", 10).expect("callers");
-    assert!(!callers.is_empty(), "expected persisted caller edge for core_helper");
+    let callers =
+        pctx_core::core::graph::store::query_callers(&conn, "core_helper", 10).expect("callers");
+    assert!(
+        !callers.is_empty(),
+        "expected persisted caller edge for core_helper"
+    );
 
-    let impact = pctx_core::core::graph::store::query_impact(
-        &conn,
-        &["src/lib_a.rs".to_string()],
-        2,
-        10,
-    )
-    .expect("impact");
+    let impact =
+        pctx_core::core::graph::store::query_impact(&conn, &["src/lib_a.rs".to_string()], 2, 10)
+            .expect("impact");
     assert!(
         impact.iter().any(|e| e.from_path.contains("caller_b.rs")),
         "expected caller_b.rs in impact of lib_a.rs, got {impact:?}"

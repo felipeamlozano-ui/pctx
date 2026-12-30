@@ -83,7 +83,9 @@ pub fn resolve_project_graphify(vault_dir: &Path, project: &str) -> Option<Graph
     let cfg_path = vault_dir.join(".pctx").join("projects.json");
     let raw = fs::read_to_string(&cfg_path).ok()?;
     let cfg = serde_json::from_str::<ProjectsConfig>(&raw).ok()?;
-    cfg.graphify.get(&project.trim().to_ascii_lowercase()).cloned()
+    cfg.graphify
+        .get(&project.trim().to_ascii_lowercase())
+        .cloned()
 }
 
 fn normalize_match_path(s: &str) -> String {

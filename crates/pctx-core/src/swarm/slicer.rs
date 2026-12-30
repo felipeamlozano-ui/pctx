@@ -319,9 +319,14 @@ pub fn slice_context(workspace: &Path, req: &SliceRequest) -> Result<SliceRespon
             break;
         }
         let formatted_full = format!("// {rel}\n{raw}");
-        if let Some((level, content, tokens)) =
-            pick_best_representation(&skeletonizer, &tokenizer, rel, &raw, &formatted_full, remaining)
-        {
+        if let Some((level, content, tokens)) = pick_best_representation(
+            &skeletonizer,
+            &tokenizer,
+            rel,
+            &raw,
+            &formatted_full,
+            remaining,
+        ) {
             used_tokens += tokens;
             chosen.push(PendingBlock {
                 tier: Tier::Immutable,
@@ -362,9 +367,14 @@ pub fn slice_context(workspace: &Path, req: &SliceRequest) -> Result<SliceRespon
             Tier::Volatile
         };
 
-        if let Some((level, content, tokens)) =
-            pick_best_representation(&skeletonizer, &tokenizer, &rel, &raw, &formatted_full, remaining)
-        {
+        if let Some((level, content, tokens)) = pick_best_representation(
+            &skeletonizer,
+            &tokenizer,
+            &rel,
+            &raw,
+            &formatted_full,
+            remaining,
+        ) {
             used_tokens += tokens;
             chosen.push(PendingBlock {
                 tier,
@@ -540,8 +550,10 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
-        let dir =
-            std::env::temp_dir().join(format!("pctx_slicer_{label}_{}_{nanos}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "pctx_slicer_{label}_{}_{nanos}",
+            std::process::id()
+        ));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("src")).unwrap();
         fs::create_dir_all(dir.join("tests")).unwrap();
@@ -582,10 +594,25 @@ mod tests {
         .unwrap();
 
         // Blackboard facts: one expired after epoch tick, one active.
-        mem_put(&ws, "orch", "contracts/v1", "old_note", "stale info", Some(1)).unwrap();
+        mem_put(
+            &ws,
+            "orch",
+            "contracts/v1",
+            "old_note",
+            "stale info",
+            Some(1),
+        )
+        .unwrap();
         mem_advance_epoch(&ws).unwrap();
-        let active_seq =
-            mem_put(&ws, "orch", "contracts/v1", "schema_v2", "Item has id: u64", None).unwrap();
+        let active_seq = mem_put(
+            &ws,
+            "orch",
+            "contracts/v1",
+            "schema_v2",
+            "Item has id: u64",
+            None,
+        )
+        .unwrap();
 
         let shared = vec!["src/contracts.rs".to_string()];
 

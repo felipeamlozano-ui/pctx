@@ -161,9 +161,11 @@ pub fn publish_worker_result(
     fs::create_dir_all(&layout.workers_dir)?;
 
     // 1. Write worker delivery report atomically.
-    let worker_file = layout
-        .workers_dir
-        .join(format!("{}_{}.md", slugify(&result.task_id), slugify(&result.role)));
+    let worker_file = layout.workers_dir.join(format!(
+        "{}_{}.md",
+        slugify(&result.task_id),
+        slugify(&result.role)
+    ));
     let worker_doc = format!(
         "---\ntask_id: {}\nrole: {}\nowner: {}\nstatus: done\n---\n\n## Assigned Slice\n\n{}\n\n## Delivery Summary\n\n{}\n",
         result.task_id, result.role, result.owner, result.assigned_slice, result.summary
@@ -260,10 +262,7 @@ fn write_atomic(path: &Path, content: &str) -> Result<()> {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("file");
+    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
     let tmp = path.with_file_name(format!(".{file_name}.tmp.{}.{nanos}", std::process::id()));
     fs::write(&tmp, content)?;
     fs::rename(&tmp, path)?;

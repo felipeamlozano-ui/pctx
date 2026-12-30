@@ -91,16 +91,29 @@ fn t03_budget_cap_never_exceeded() {
     let pkg = prepare("Explique service_5", &ctx).expect("prepare");
     assert!(pkg.total_repo_bytes > 150_000);
     assert!(pkg.package_bytes <= ctx.profile.budget_bytes);
-    assert!(pkg.saved_pct >= 95.0, "expected >= 95% saved, got {}", pkg.saved_pct);
+    assert!(
+        pkg.saved_pct >= 95.0,
+        "expected >= 95% saved, got {}",
+        pkg.saved_pct
+    );
 }
 
 #[test]
 fn t04_symbol_extraction_multi_language() {
     let ws = TempWs::new("t04");
-    ws.write("a.rs", "pub async fn compile_ctx() {}\npub struct CoreEngine {}\n");
-    ws.write("b.py", "class RagIndexer:\n    async def query_docs(self):\n        pass\n");
+    ws.write(
+        "a.rs",
+        "pub async fn compile_ctx() {}\npub struct CoreEngine {}\n",
+    );
+    ws.write(
+        "b.py",
+        "class RagIndexer:\n    async def query_docs(self):\n        pass\n",
+    );
     ws.write("c.dart", "class TupiLessonCard {}\nvoid renderCard() {}\n");
-    ws.write("d.ts", "export async function fetchLesson() {}\nexport interface LessonDto {}\n");
+    ws.write(
+        "d.ts",
+        "export async function fetchLesson() {}\nexport interface LessonDto {}\n",
+    );
     ws.write("README.md", "# TupiLingo Core\n## Architecture\n");
 
     let ctx = ws.ctx();
@@ -118,7 +131,10 @@ fn t04_symbol_extraction_multi_language() {
 fn t05_relevance_ranking_prioritizes_target_file() {
     let ws = TempWs::new("t05");
     for i in 0..18 {
-        ws.write(&format!("noise/file_{i}.py"), "def unrelated():\n    pass\n");
+        ws.write(
+            &format!("noise/file_{i}.py"),
+            "def unrelated():\n    pass\n",
+        );
     }
     ws.write(
         "ai/rag_service.py",
@@ -153,10 +169,15 @@ fn t07_strict_profile_applies_scope_and_contract() {
     let long_prompt = "Analise main.rs detalhadamente; depois verifique todas as outras pastas; e finalmente gere um relatório completo.";
     let pkg = prepare(long_prompt, &ctx).expect("prepare");
     assert!(pkg.refined_prompt.contains(&ctx.profile.contract_header));
-    assert!(pkg.refined_prompt.contains("depois verifique todas as outras pastas"));
-    assert!(pkg.refined_prompt.contains("e finalmente gere um relatório completo"));
+    assert!(pkg
+        .refined_prompt
+        .contains("depois verifique todas as outras pastas"));
+    assert!(pkg
+        .refined_prompt
+        .contains("e finalmente gere um relatório completo"));
 
-    let raw_metrics = fs::read_to_string(ws.dir.join("runs").join("metrics.jsonl")).expect("metrics");
+    let raw_metrics =
+        fs::read_to_string(ws.dir.join("runs").join("metrics.jsonl")).expect("metrics");
     let m: RunMetric = serde_json::from_str(raw_metrics.lines().last().unwrap()).expect("parse");
     assert!(!m.manifest.applied.contains(&StageId::Scope));
     assert!(m.manifest.applied.contains(&StageId::Contract));
@@ -169,11 +190,15 @@ fn t08_contract_respects_min_prompt_chars_threshold() {
     let ctx = ws.ctx();
 
     let short_pkg = prepare("Explique lib.rs", &ctx).expect("short");
-    assert!(!short_pkg.refined_prompt.contains(&ctx.profile.contract_header));
+    assert!(!short_pkg
+        .refined_prompt
+        .contains(&ctx.profile.contract_header));
 
     let long_prompt = "Explique lib.rs ".repeat(20);
     let long_pkg = prepare(&long_prompt, &ctx).expect("long");
-    assert!(long_pkg.refined_prompt.contains(&ctx.profile.contract_header));
+    assert!(long_pkg
+        .refined_prompt
+        .contains(&ctx.profile.contract_header));
 }
 
 #[test]

@@ -56,7 +56,10 @@ pub struct PackerConfig {
 
 impl Default for PackerConfig {
     fn default() -> Self {
-        Self { mu: 0.15, beta: 0.8 }
+        Self {
+            mu: 0.15,
+            beta: 0.8,
+        }
     }
 }
 
@@ -99,8 +102,8 @@ impl ContextPacker {
             .iter()
             .enumerate()
             .map(|(idx, c)| {
-                let is_dep = active_deps.contains(c.id.as_str())
-                    || active_deps.contains(c.path.as_str());
+                let is_dep =
+                    active_deps.contains(c.id.as_str()) || active_deps.contains(c.path.as_str());
                 let base_tokens = tokenizer.count_tokens(&c.full_content);
                 let boost = if c.is_active {
                     1000.0

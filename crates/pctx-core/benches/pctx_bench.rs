@@ -72,5 +72,9 @@ fn bench_ast_skeletonizer_500_lines(c: &mut Criterion) {
     });
 }
 
-criterion_group!(benches, bench_n_star_100_turns, bench_ast_skeletonizer_500_lines);
+criterion_group!(
+    benches,
+    bench_n_star_100_turns,
+    bench_ast_skeletonizer_500_lines
+);
 criterion_main!(benches);

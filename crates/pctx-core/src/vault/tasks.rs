@@ -23,7 +23,10 @@ pub fn parse_tasks(full_raw: &str, body: &str, body_start_line: usize) -> Vec<Pa
             if !seen_lines.insert(line_num) {
                 continue;
             }
-            let raw_line = all_lines.get(line_num.saturating_sub(1)).copied().unwrap_or("");
+            let raw_line = all_lines
+                .get(line_num.saturating_sub(1))
+                .copied()
+                .unwrap_or("");
             let text = clean_task_text(raw_line);
             if text.is_empty() {
                 continue;

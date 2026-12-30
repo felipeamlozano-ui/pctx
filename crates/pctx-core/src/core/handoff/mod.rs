@@ -1,3 +1,5 @@
 pub mod compiler;
 
-pub use compiler::{ExecutionFrontier, HandoffArtifact, HandoffCompiler, HandoffInput, HandoffSnapshot};
+pub use compiler::{
+    ExecutionFrontier, HandoffArtifact, HandoffCompiler, HandoffInput, HandoffSnapshot,
+};

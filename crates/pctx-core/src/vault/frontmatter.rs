@@ -103,7 +103,12 @@ fn infer_frontmatter(fallback_id: &str, rel_path: &str) -> VaultFrontmatter {
                 Some(r),
             )
         } else {
-            ("project".to_string(), format!("project:{proj}"), Some(proj), None)
+            (
+                "project".to_string(),
+                format!("project:{proj}"),
+                Some(proj),
+                None,
+            )
         }
     } else if let Some(rest) = norm.strip_prefix("01_roles/") {
         let r = rest.split('/').next().unwrap_or("unknown").to_string();

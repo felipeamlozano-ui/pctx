@@ -4,12 +4,10 @@ use std::path::{Path, PathBuf};
 use clap::{Parser, Subcommand};
 use serde_json::{json, Value};
 
-use std::io::Read;
 use pctx_core::brain::hook::{
     evaluate_browser_guard, evaluate_cmd_guard, evaluate_read_guard, read_stdin_json_if_piped,
     resolve_workspace, run_checkpoint, run_index, run_post_edit, run_session_start_hook_with_vault,
 };
-use pctx_core::core::packer::log_fold::LogEntropyFolder;
 use pctx_core::brain::store::{format_recall_compact, BrainStore, RecallKind};
 use pctx_core::context::{
     compile_workspace_handoff, expand_file, load_profile, prepare, record_session_turn,
@@ -20,13 +18,15 @@ use pctx_core::core::graph::{
     query_workspace_tests_for,
 };
 use pctx_core::core::math::TurnTelemetry;
+use pctx_core::core::packer::log_fold::LogEntropyFolder;
 use pctx_core::mcp::{run_stdio_server_with_profile, McpProfile};
 use pctx_core::policy::{Policy, PolicyPreset};
 use pctx_core::types::Ctx;
 use pctx_core::vault::ops::{append_checkpoint_atomic, brief_for_role_with_graphify, recall_vault};
-use pctx_core::vault::{resolve_project, resolve_project_graphify, resolve_vault_dir};
 use pctx_core::vault::sync::sync_vault;
+use pctx_core::vault::{resolve_project, resolve_project_graphify, resolve_vault_dir};
 use pctx_core::web::{serve_daemon, serve_panel};
+use std::io::Read;
 
 const EMBEDDED_SKILL: &str = include_str!("../../../skills/pctx/SKILL.md");
 
@@ -206,9 +206,7 @@ enum GraphCommand {
 enum PolicyCommand {
     Status,
     Explain,
-    SetPreset {
-        preset: String,
-    },
+    SetPreset { preset: String },
 }
 
 #[derive(Subcommand)]
@@ -351,19 +349,20 @@ fn main() {
             let proj = resolve_project(&vdir, &cli.workspace, project.as_deref());
             let graphify = resolve_project_graphify(&vdir, &proj);
             let store = BrainStore::open_readonly(&cli.workspace).expect("open brain.db");
-            let out = brief_for_role_with_graphify(
-                store.conn(),
-                &proj,
-                &role,
-                budget,
-                graphify.as_ref(),
-            )
-            .unwrap_or_else(|_| {
-                let mut rw = BrainStore::open(&cli.workspace).expect("open brain.db");
-                let _ = sync_vault(rw.conn_mut(), &vdir);
-                brief_for_role_with_graphify(rw.conn(), &proj, &role, budget, graphify.as_ref())
-                    .expect("brief failed")
-            });
+            let out =
+                brief_for_role_with_graphify(store.conn(), &proj, &role, budget, graphify.as_ref())
+                    .unwrap_or_else(|_| {
+                        let mut rw = BrainStore::open(&cli.workspace).expect("open brain.db");
+                        let _ = sync_vault(rw.conn_mut(), &vdir);
+                        brief_for_role_with_graphify(
+                            rw.conn(),
+                            &proj,
+                            &role,
+                            budget,
+                            graphify.as_ref(),
+                        )
+                        .expect("brief failed")
+                    });
             println!("{out}");
         }
         Command::Checkpoint {
@@ -445,10 +444,22 @@ fn main() {
                 println!("No telemetry records in {}", path.display());
                 return;
             }
-            let sum_in: u64 = records.iter().map(|r| r["input_tokens"].as_u64().unwrap_or(0)).sum();
-            let sum_ca: u64 = records.iter().map(|r| r["cache_read_tokens"].as_u64().unwrap_or(0)).sum();
-            let sum_out: u64 = records.iter().map(|r| r["output_tokens"].as_u64().unwrap_or(0)).sum();
-            let sum_peak: u64 = records.iter().map(|r| r["peak_ctx"].as_u64().unwrap_or(0)).sum();
+            let sum_in: u64 = records
+                .iter()
+                .map(|r| r["input_tokens"].as_u64().unwrap_or(0))
+                .sum();
+            let sum_ca: u64 = records
+                .iter()
+                .map(|r| r["cache_read_tokens"].as_u64().unwrap_or(0))
+                .sum();
+            let sum_out: u64 = records
+                .iter()
+                .map(|r| r["output_tokens"].as_u64().unwrap_or(0))
+                .sum();
+            let sum_peak: u64 = records
+                .iter()
+                .map(|r| r["peak_ctx"].as_u64().unwrap_or(0))
+                .sum();
             let hit = if sum_in + sum_ca > 0 {
                 (sum_ca as f64 / (sum_in + sum_ca) as f64) * 100.0
             } else {
@@ -462,7 +473,12 @@ fn main() {
             for r in records.iter().take(3) {
                 println!(
                     "  - {} | {} | peak={} | out={} | errs={} | wait_to={}",
-                    r["session_id"].as_str().unwrap_or("?").chars().take(8).collect::<String>(),
+                    r["session_id"]
+                        .as_str()
+                        .unwrap_or("?")
+                        .chars()
+                        .take(8)
+                        .collect::<String>(),
                     r["model"].as_str().unwrap_or("?"),
                     r["peak_ctx"].as_u64().unwrap_or(0),
                     r["output_tokens"].as_u64().unwrap_or(0),
@@ -498,7 +514,9 @@ fn main() {
         Command::Graph { sub } => match sub {
             GraphCommand::Callers { target, limit } => {
                 match query_workspace_callers(&cli.workspace, &target, limit) {
-                    Ok(edges) => println!("{}", serde_json::to_string_pretty(&edges).expect("json")),
+                    Ok(edges) => {
+                        println!("{}", serde_json::to_string_pretty(&edges).expect("json"))
+                    }
                     Err(e) => {
                         eprintln!("pctx graph callers error: {e}");
                         std::process::exit(1);
@@ -507,7 +525,9 @@ fn main() {
             }
             GraphCommand::Callees { target, limit } => {
                 match query_workspace_callees(&cli.workspace, &target, limit) {
-                    Ok(edges) => println!("{}", serde_json::to_string_pretty(&edges).expect("json")),
+                    Ok(edges) => {
+                        println!("{}", serde_json::to_string_pretty(&edges).expect("json"))
+                    }
                     Err(e) => {
                         eprintln!("pctx graph callees error: {e}");
                         std::process::exit(1);
@@ -516,7 +536,9 @@ fn main() {
             }
             GraphCommand::Impact { target, depth } => {
                 match query_workspace_impact(&cli.workspace, &target, depth) {
-                    Ok(edges) => println!("{}", serde_json::to_string_pretty(&edges).expect("json")),
+                    Ok(edges) => {
+                        println!("{}", serde_json::to_string_pretty(&edges).expect("json"))
+                    }
                     Err(e) => {
                         eprintln!("pctx graph impact error: {e}");
                         std::process::exit(1);
@@ -525,7 +547,9 @@ fn main() {
             }
             GraphCommand::Tests { target } => {
                 match query_workspace_tests_for(&cli.workspace, &target) {
-                    Ok(tests) => println!("{}", serde_json::to_string_pretty(&tests).expect("json")),
+                    Ok(tests) => {
+                        println!("{}", serde_json::to_string_pretty(&tests).expect("json"))
+                    }
                     Err(e) => {
                         eprintln!("pctx graph tests error: {e}");
                         std::process::exit(1);
@@ -593,7 +617,10 @@ fn main() {
                 let raw = match fs::read_to_string(&json_file) {
                     Ok(s) => s,
                     Err(e) => {
-                        eprintln!("pctx browser prune error reading {}: {e}", json_file.display());
+                        eprintln!(
+                            "pctx browser prune error reading {}: {e}",
+                            json_file.display()
+                        );
                         std::process::exit(1);
                     }
                 };
@@ -857,7 +884,10 @@ fn run_hook_command(sub: HookCommand) {
             };
             let ws = resolve_workspace(workspace.as_deref(), stdin_json.as_ref());
             match run_session_start_hook_with_vault(&ws, budget, sync_vault, role.as_deref()) {
-                Ok(val) => println!("{}", serde_json::to_string(&val).unwrap_or_else(|_| "{}".into())),
+                Ok(val) => println!(
+                    "{}",
+                    serde_json::to_string(&val).unwrap_or_else(|_| "{}".into())
+                ),
                 Err(_) => println!("{{}}"),
             }
         }
@@ -885,10 +915,15 @@ fn run_hook_command(sub: HookCommand) {
                             .and_then(|s| s.as_str())
                             .map(|s| s.to_string())
                     });
-                if let Some(hint) =
-                    pctx_core::brain::hook::record_edit_file_outcome(val, fp.as_deref(), err.as_deref())
-                {
-                    println!("{}", serde_json::to_string(&hint).unwrap_or_else(|_| "{}".into()));
+                if let Some(hint) = pctx_core::brain::hook::record_edit_file_outcome(
+                    val,
+                    fp.as_deref(),
+                    err.as_deref(),
+                ) {
+                    println!(
+                        "{}",
+                        serde_json::to_string(&hint).unwrap_or_else(|_| "{}".into())
+                    );
                     return;
                 }
             }
@@ -909,7 +944,11 @@ fn run_hook_command(sub: HookCommand) {
         HookCommand::ReadGuard { cap } => {
             if let Some(val) = read_stdin_json_if_piped() {
                 if let Some(deny) = evaluate_read_guard(&val, cap) {
-                    println!("{}", serde_json::to_string(&deny).unwrap_or_else(|_| "{\"decision\":\"allow\"}".into()));
+                    println!(
+                        "{}",
+                        serde_json::to_string(&deny)
+                            .unwrap_or_else(|_| "{\"decision\":\"allow\"}".into())
+                    );
                     return;
                 }
             }
@@ -918,7 +957,11 @@ fn run_hook_command(sub: HookCommand) {
         HookCommand::BrowserGuard { max_script_bytes } => {
             if let Some(val) = read_stdin_json_if_piped() {
                 if let Some(deny) = evaluate_browser_guard(&val, max_script_bytes) {
-                    println!("{}", serde_json::to_string(&deny).unwrap_or_else(|_| "{\"decision\":\"allow\"}".into()));
+                    println!(
+                        "{}",
+                        serde_json::to_string(&deny)
+                            .unwrap_or_else(|_| "{\"decision\":\"allow\"}".into())
+                    );
                     return;
                 }
             }
@@ -934,7 +977,11 @@ fn run_hook_command(sub: HookCommand) {
         HookCommand::CwdGuard => {
             if let Some(val) = read_stdin_json_if_piped() {
                 if let Some(deny) = pctx_core::brain::hook::evaluate_agy_fast_cwd_guard(&val) {
-                    println!("{}", serde_json::to_string(&deny).unwrap_or_else(|_| "{\"decision\":\"allow\"}".into()));
+                    println!(
+                        "{}",
+                        serde_json::to_string(&deny)
+                            .unwrap_or_else(|_| "{\"decision\":\"allow\"}".into())
+                    );
                     return;
                 }
             }
@@ -943,7 +990,11 @@ fn run_hook_command(sub: HookCommand) {
         HookCommand::CmdGuard => {
             if let Some(val) = read_stdin_json_if_piped() {
                 if let Some(deny) = evaluate_cmd_guard(&val) {
-                    println!("{}", serde_json::to_string(&deny).unwrap_or_else(|_| "{\"decision\":\"allow\"}".into()));
+                    println!(
+                        "{}",
+                        serde_json::to_string(&deny)
+                            .unwrap_or_else(|_| "{\"decision\":\"allow\"}".into())
+                    );
                     return;
                 }
             }

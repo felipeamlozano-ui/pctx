@@ -42,7 +42,9 @@ fn complex_noisy_page_prunes_to_800_tokens_with_marks() {
     assert!(snap.text.contains("#2|button|Apply Filter"));
     assert!(snap.text.contains("H1: Accounts Payable Dashboard"));
     assert!(snap.text.contains("H2: Pending Approvals"));
-    assert!(snap.text.contains("ALERT: 2 invoices require immediate review"));
+    assert!(snap
+        .text
+        .contains("ALERT: 2 invoices require immediate review"));
     assert!(!snap.text.contains("Hidden Button"));
 
     let el1 = snap.resolve_mark(1).expect("mark #1 present");

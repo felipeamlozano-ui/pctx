@@ -82,9 +82,7 @@ fn generate_session_token() -> String {
 }
 
 fn is_allowed_origin(origin: &str) -> bool {
-    if origin == "tauri://localhost"
-        || origin == "http://127.0.0.1"
-        || origin == "http://localhost"
+    if origin == "tauri://localhost" || origin == "http://127.0.0.1" || origin == "http://localhost"
     {
         return true;
     }
@@ -108,11 +106,7 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-async fn csrf_guard(
-    State(st): State<Arc<AppState>>,
-    req: Request,
-    next: Next,
-) -> Response {
+async fn csrf_guard(State(st): State<Arc<AppState>>, req: Request, next: Next) -> Response {
     if matches!(
         *req.method(),
         Method::POST | Method::PUT | Method::DELETE | Method::PATCH
@@ -137,7 +131,9 @@ async fn csrf_guard(
         {
             return (
                 StatusCode::FORBIDDEN,
-                Json(serde_json::json!({ "ok": false, "error": "invalid or missing X-Pctx-Token" })),
+                Json(
+                    serde_json::json!({ "ok": false, "error": "invalid or missing X-Pctx-Token" }),
+                ),
             )
                 .into_response();
         }
@@ -234,7 +230,10 @@ fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/swarm", get(get_swarm))
         .route("/api/swarm/sessions", get(get_swarm_sessions))
         .route("/api/swarm/blackboard", get(get_swarm_blackboard))
-        .route("/api/policy", get(get_policy).put(put_policy).post(put_policy))
+        .route(
+            "/api/policy",
+            get(get_policy).put(put_policy).post(put_policy),
+        )
         .route("/api/policy/preset", post(post_policy_preset))
         .route("/api/browser/recipes", get(get_browser_recipes))
         .route("/api/browser/recipes/{name}", delete(delete_browser_recipe))
@@ -386,12 +385,18 @@ async fn get_workspaces(State(st): State<Arc<AppState>>) -> Json<serde_json::Val
         if !p.is_dir() {
             return;
         }
-        let clean = p.to_string_lossy().trim_end_matches(['\\', '/']).to_string();
+        let clean = p
+            .to_string_lossy()
+            .trim_end_matches(['\\', '/'])
+            .to_string();
         let key = norm_ws_key(p);
         if found.contains_key(&key) {
             return;
         }
-        let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("workspace");
+        let name = p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("workspace");
         let lang = detect_project_marker(p).unwrap_or("Folder");
         let has_pctx = p.join(".pctx").exists() || p.join("runs").exists();
         let has_git = p.join(".git").exists();
@@ -517,7 +522,9 @@ async fn get_memory(
     let ws = resolve_ws(&st, q.workspace.as_deref());
     if let Some(query_str) = q.q.as_deref().filter(|s| !s.trim().is_empty()) {
         match mem_search(&ws, query_str, None, 30, 16384) {
-            Ok(entries) => Json(serde_json::json!({ "latest_seq": entries.first().map(|e| e.seq).unwrap_or(0), "entries": entries })),
+            Ok(entries) => Json(
+                serde_json::json!({ "latest_seq": entries.first().map(|e| e.seq).unwrap_or(0), "entries": entries }),
+            ),
             Err(e) => Json(serde_json::json!({ "error": e.to_string() })),
         }
     } else {
@@ -539,8 +546,12 @@ struct MemPutReq {
     key: String,
     value: String,
 }
-fn default_agent() -> String { "user-panel".to_string() }
-fn default_ns() -> String { "shared".to_string() }
+fn default_agent() -> String {
+    "user-panel".to_string()
+}
+fn default_ns() -> String {
+    "shared".to_string()
+}
 
 async fn post_memory(
     State(st): State<Arc<AppState>>,
@@ -553,8 +564,18 @@ async fn post_memory(
             Json(serde_json::json!({ "ok": false, "error": "key e value obrigatórios" })),
         );
     }
-    match mem_put(&ws, &body.agent_id, &body.namespace, &body.key, &body.value, None) {
-        Ok(seq) => (StatusCode::OK, Json(serde_json::json!({ "ok": true, "seq": seq }))),
+    match mem_put(
+        &ws,
+        &body.agent_id,
+        &body.namespace,
+        &body.key,
+        &body.value,
+        None,
+    ) {
+        Ok(seq) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "ok": true, "seq": seq })),
+        ),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({ "ok": false, "error": e.to_string() })),
@@ -567,7 +588,9 @@ fn update_transcript_stats_from_line(state: &mut TranscriptTailState, line: &str
         state.user_msgs += 1;
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
             if let Some(c) = v.get("content").and_then(|x| x.as_str()) {
-                let clean = c.replace("<USER_REQUEST>", "").replace("</USER_REQUEST>", "");
+                let clean = c
+                    .replace("<USER_REQUEST>", "")
+                    .replace("</USER_REQUEST>", "");
                 let trimmed = clean.trim();
                 if !trimmed.is_empty() {
                     state.last_prompt = trimmed.chars().take(120).collect();
@@ -644,10 +667,7 @@ async fn get_swarm(
 
     let mut sessions = Vec::new();
     if let Some(home) = crate::paths::try_home_dir() {
-        let brain_dir = home
-            .join(".gemini")
-            .join("antigravity")
-            .join("brain");
+        let brain_dir = home.join(".gemini").join("antigravity").join("brain");
         if let Ok(rd) = fs::read_dir(&brain_dir) {
             let mut dirs: Vec<(std::time::SystemTime, PathBuf)> = rd
                 .flatten()
@@ -656,7 +676,10 @@ async fn get_swarm(
                     if !p.is_dir() {
                         return None;
                     }
-                    let log = p.join(".system_generated").join("logs").join("transcript.jsonl");
+                    let log = p
+                        .join(".system_generated")
+                        .join("logs")
+                        .join("transcript.jsonl");
                     if !log.is_file() {
                         return None;
                     }
@@ -667,8 +690,15 @@ async fn get_swarm(
             dirs.sort_by_key(|d| std::cmp::Reverse(d.0));
 
             for (_, p) in dirs.into_iter().take(12) {
-                let cid = p.file_name().and_then(|n| n.to_str()).unwrap_or("").to_string();
-                let log = p.join(".system_generated").join("logs").join("transcript.jsonl");
+                let cid = p
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("")
+                    .to_string();
+                let log = p
+                    .join(".system_generated")
+                    .join("logs")
+                    .join("transcript.jsonl");
                 let (_, stats) = read_transcript_incremental(&st.transcript_tail_cache, &log);
 
                 sessions.push(serde_json::json!({
@@ -836,7 +866,11 @@ async fn get_swarm_sessions(
         }
     }
 
-    collect_session_dirs(&ws.join(".pctx").join("sessions"), "workspace", &mut sessions);
+    collect_session_dirs(
+        &ws.join(".pctx").join("sessions"),
+        "workspace",
+        &mut sessions,
+    );
     let vdir = resolve_vault_dir(None);
     if vdir.is_dir() {
         let slug = resolve_project(&vdir, &ws, None);
@@ -985,7 +1019,15 @@ fn compute_session_health(workspace: &std::path::Path) -> serde_json::Value {
             source = "baseline";
         } else {
             let mut cum_tokens = 0usize;
-            for (idx, r) in runs.iter().rev().take(20).collect::<Vec<_>>().into_iter().rev().enumerate() {
+            for (idx, r) in runs
+                .iter()
+                .rev()
+                .take(20)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .enumerate()
+            {
                 let turn_toks = (r.refined_bytes + r.context_bytes).div_ceil(4).max(120);
                 cum_tokens += turn_toks;
                 history.push(crate::core::math::TurnTelemetry {
@@ -1048,7 +1090,10 @@ async fn post_handoff(
 ) -> impl IntoResponse {
     let ws = resolve_ws(&st, None);
     match compile_workspace_handoff(&ws, &body.next_step, body.max_tokens) {
-        Ok(art) => (StatusCode::OK, Json(serde_json::json!({ "ok": true, "handoff": art }))),
+        Ok(art) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "ok": true, "handoff": art })),
+        ),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({ "ok": false, "error": e.to_string() })),
@@ -2268,10 +2313,7 @@ mod tests {
             fs::read_to_string(dir.join("profiles.toml")).unwrap(),
             "active = \"economy\"\n"
         );
-        assert_eq!(
-            fs::read_to_string(dir.join("entities.toml")).unwrap(),
-            ""
-        );
+        assert_eq!(fs::read_to_string(dir.join("entities.toml")).unwrap(), "");
 
         server.abort();
         let _ = fs::remove_dir_all(&dir);
@@ -2293,7 +2335,8 @@ mod tests {
         ));
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("transcript.jsonl");
-        let line1 = "{\"type\":\"USER_INPUT\",\"content\":\"<USER_REQUEST>hello world</USER_REQUEST>\"}\n";
+        let line1 =
+            "{\"type\":\"USER_INPUT\",\"content\":\"<USER_REQUEST>hello world</USER_REQUEST>\"}\n";
         fs::write(&path, line1).unwrap();
 
         let cache: TranscriptTailCache = Arc::new(Mutex::new(HashMap::new()));
@@ -2409,7 +2452,10 @@ mod tests {
         )
         .await;
         assert_eq!(status_code(&r_put_ok), 200);
-        assert_eq!(Policy::load_for_workspace(&dir).preset, PolicyPreset::Fortress);
+        assert_eq!(
+            Policy::load_for_workspace(&dir).preset,
+            PolicyPreset::Fortress
+        );
 
         // POST /api/policy/preset -> balanced.
         let preset_body = r#"{"preset":"balanced"}"#;
@@ -2422,7 +2468,10 @@ mod tests {
         )
         .await;
         assert_eq!(status_code(&r_preset), 200);
-        assert_eq!(Policy::load_for_workspace(&dir).preset, PolicyPreset::Balanced);
+        assert_eq!(
+            Policy::load_for_workspace(&dir).preset,
+            PolicyPreset::Balanced
+        );
 
         // GET /api/swarm/blackboard returns redb entry.
         let r_bb = raw_http(
@@ -2504,4 +2553,3 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 }
-

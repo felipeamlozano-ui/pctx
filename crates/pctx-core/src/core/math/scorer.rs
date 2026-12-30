@@ -223,7 +223,11 @@ impl ContextScorer {
                 (DominantFactor::ErrorPoisoning, w[3] * r_poison),
                 (DominantFactor::NoiseRatio, w[4] * phi_noise),
             ];
-            let risk_h: f64 = contribs.iter().map(|(_, v)| *v).sum::<f64>().clamp(0.0, 1.0);
+            let risk_h: f64 = contribs
+                .iter()
+                .map(|(_, v)| *v)
+                .sum::<f64>()
+                .clamp(0.0, 1.0);
             let health_score = (1.0 - risk_h).clamp(0.0, 1.0);
             let dominant_factor = contribs
                 .iter()
@@ -320,10 +324,7 @@ impl ContextScorer {
 }
 
 /// Computes normalized Jensen-Shannon Divergence using log_2, guaranteed in [0, 1].
-pub fn jensen_shannon_divergence(
-    p: &FxHashMap<&str, f64>,
-    q: &FxHashMap<&str, f64>,
-) -> f64 {
+pub fn jensen_shannon_divergence(p: &FxHashMap<&str, f64>, q: &FxHashMap<&str, f64>) -> f64 {
     if p.is_empty() && q.is_empty() {
         return 0.0;
     }

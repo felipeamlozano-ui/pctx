@@ -55,7 +55,11 @@ mod tests {
         assert_eq!(applied, Applied::Skipped);
         assert_eq!(intent.raw, prompt);
         assert_eq!(
-            intent.facts.iter().find(|f| f.key == "scope_units").map(|f| f.value.as_str()),
+            intent
+                .facts
+                .iter()
+                .find(|f| f.key == "scope_units")
+                .map(|f| f.value.as_str()),
             Some("3")
         );
     }

@@ -62,8 +62,7 @@ pub fn merge_toml_mcp_entry(existing_raw: &str, bin_path: &Path, _rules_path: &P
     let mut doc: toml::Value = if existing_raw.trim().is_empty() {
         toml::Value::Table(toml::map::Map::new())
     } else {
-        toml::from_str(existing_raw)
-            .unwrap_or_else(|_| toml::Value::Table(toml::map::Map::new()))
+        toml::from_str(existing_raw).unwrap_or_else(|_| toml::Value::Table(toml::map::Map::new()))
     };
     if !doc.is_table() {
         doc = toml::Value::Table(toml::map::Map::new());
@@ -275,7 +274,10 @@ pub fn detect_adapters(home: &Path) -> Vec<Box<dyn HostAdapter>> {
 ///
 /// For `auto`, returns the first detected host adapter, falling back to `AntigravityAdapter`
 /// if none are detected so `pctx setup` never fails.
-pub fn resolve_adapter(spec: &str, home: &Path) -> std::result::Result<Box<dyn HostAdapter>, String> {
+pub fn resolve_adapter(
+    spec: &str,
+    home: &Path,
+) -> std::result::Result<Box<dyn HostAdapter>, String> {
     let norm = spec.trim().to_ascii_lowercase();
     match norm.as_str() {
         "auto" | "" => Ok(detect_adapters(home)
@@ -298,10 +300,7 @@ mod tests {
     use super::*;
 
     fn temp_home(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "pctx_adapters_{name}_{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("pctx_adapters_{name}_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
@@ -354,11 +353,8 @@ mod tests {
         assert_eq!(jv["mcpServers"]["pctx"]["command"], "/usr/local/bin/pctx");
         assert_eq!(jv["mcpServers"]["pctx"]["args"][0], "serve-mcp");
 
-        let toml_out = CodexAdapter.render_mcp_entry(
-            "[mcp_servers.other]\ncommand = \"echo\"\n",
-            bin,
-            rules,
-        );
+        let toml_out =
+            CodexAdapter.render_mcp_entry("[mcp_servers.other]\ncommand = \"echo\"\n", bin, rules);
         let tv: toml::Value = toml::from_str(&toml_out).unwrap();
         assert!(tv["mcp_servers"]["other"].is_table());
         assert_eq!(

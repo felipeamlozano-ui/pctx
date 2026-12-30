@@ -37,8 +37,9 @@ pub struct TiktokenTokenizer {
 
 impl TiktokenTokenizer {
     pub fn try_new() -> Result<Self> {
-        let bpe = tiktoken_rs::cl100k_base()
-            .map_err(|e| PctxError::Config(format!("failed to initialize tiktoken cl100k_base: {e}")))?;
+        let bpe = tiktoken_rs::cl100k_base().map_err(|e| {
+            PctxError::Config(format!("failed to initialize tiktoken cl100k_base: {e}"))
+        })?;
         Ok(Self { bpe })
     }
 }

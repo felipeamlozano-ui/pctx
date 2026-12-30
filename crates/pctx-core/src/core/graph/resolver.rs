@@ -131,7 +131,8 @@ pub fn resolve_workspace_edges(files: &HashMap<String, FileGraphData>) -> Vec<Re
         for imp in &data.imports {
             if let Some(target_path) = resolve_import(src_path, &data.lang, imp, &norm_to_path) {
                 if target_path != *src_path {
-                    let Some(target_key) = norm_to_path.get(&target_path).map(|s| s.as_str()) else {
+                    let Some(target_key) = norm_to_path.get(&target_path).map(|s| s.as_str())
+                    else {
                         continue;
                     };
                     imported.push((
@@ -321,7 +322,10 @@ fn resolve_rust_import(
         candidates.push(join_norm(src_dir, &format!("{name}.rs")));
         candidates.push(join_norm(src_dir, &format!("{name}/mod.rs")));
     } else if let Some(rest) = mp.strip_prefix("crate::") {
-        let segs: Vec<&str> = rest.split("::").filter(|s| !s.is_empty() && *s != "*").collect();
+        let segs: Vec<&str> = rest
+            .split("::")
+            .filter(|s| !s.is_empty() && *s != "*")
+            .collect();
         for take in (1..=segs.len()).rev() {
             let rel = segs[..take].join("/");
             candidates.push(format!("src/{rel}.rs"));
@@ -331,14 +335,20 @@ fn resolve_rust_import(
         }
     } else if let Some(rest) = mp.strip_prefix("super::") {
         let parent = parent_dir(src_dir);
-        let segs: Vec<&str> = rest.split("::").filter(|s| !s.is_empty() && *s != "*").collect();
+        let segs: Vec<&str> = rest
+            .split("::")
+            .filter(|s| !s.is_empty() && *s != "*")
+            .collect();
         for take in (1..=segs.len()).rev() {
             let rel = segs[..take].join("/");
             candidates.push(join_norm(&parent, &format!("{rel}.rs")));
             candidates.push(join_norm(&parent, &format!("{rel}/mod.rs")));
         }
     } else if let Some(rest) = mp.strip_prefix("self::") {
-        let segs: Vec<&str> = rest.split("::").filter(|s| !s.is_empty() && *s != "*").collect();
+        let segs: Vec<&str> = rest
+            .split("::")
+            .filter(|s| !s.is_empty() && *s != "*")
+            .collect();
         for take in (1..=segs.len()).rev() {
             let rel = segs[..take].join("/");
             candidates.push(join_norm(src_dir, &format!("{rel}.rs")));

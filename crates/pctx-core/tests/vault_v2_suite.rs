@@ -7,8 +7,8 @@ use pctx_core::vault::ops::{
     append_checkpoint_atomic, board_for_role, brief_for_role, brief_for_role_with_graphify,
     recall_vault, skill_get, skill_match, skill_match_for_project, update_task_atomic,
 };
-use pctx_core::vault::{resolve_project, resolve_project_graphify};
 use pctx_core::vault::sync::sync_vault;
+use pctx_core::vault::{resolve_project, resolve_project_graphify};
 use rusqlite::Connection;
 
 fn temp_dir(name: &str) -> PathBuf {
@@ -145,7 +145,9 @@ fn migration_v1_to_v3_is_idempotent_and_fixes_symbols_au() {
     init_schema(&conn).unwrap();
     init_schema(&conn).unwrap();
 
-    let ver: i32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+    let ver: i32 = conn
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
     assert_eq!(ver, 5);
 
     conn.execute(
@@ -181,11 +183,19 @@ fn vault_sync_project_role_isolation_and_atomic_cas() {
 
     // Project resolution from workspace path
     assert_eq!(
-        resolve_project(&vault, std::path::Path::new(r"C:\Users\Felipe\Desktop\TupiLingo"), None),
+        resolve_project(
+            &vault,
+            std::path::Path::new(r"C:\Users\Felipe\Desktop\TupiLingo"),
+            None
+        ),
         "tupilingo"
     );
     assert_eq!(
-        resolve_project(&vault, std::path::Path::new(r"C:\Users\Felipe\Downloads\RustCore"), None),
+        resolve_project(
+            &vault,
+            std::path::Path::new(r"C:\Users\Felipe\Downloads\RustCore"),
+            None
+        ),
         "pctx"
     );
     assert_eq!(
@@ -217,15 +227,33 @@ fn vault_sync_project_role_isolation_and_atomic_cas() {
     assert!(!pctx_fe_brief.contains("FEA11ALPHA"));
     assert!(!pctx_fe_brief.contains("TUPI_ONLY_STACK"));
 
-    let cross_recall = recall_vault(store.conn(), "RUSTCORE_X99_UNIQUE", "tupilingo", Some("frontend"), 5).unwrap();
-    assert!(cross_recall.is_empty(), "tupilingo leaked pctx docs: {:?}", cross_recall);
+    let cross_recall = recall_vault(
+        store.conn(),
+        "RUSTCORE_X99_UNIQUE",
+        "tupilingo",
+        Some("frontend"),
+        5,
+    )
+    .unwrap();
+    assert!(
+        cross_recall.is_empty(),
+        "tupilingo leaked pctx docs: {:?}",
+        cross_recall
+    );
 
     let tupi_board = board_for_role(store.conn(), "tupilingo", Some("frontend"), false).unwrap();
     assert_eq!(tupi_board.len(), 2);
     assert!(tupi_board.iter().all(|t| t.role == "frontend"));
 
     // Global docs remain accessible from any project
-    let global_recall = recall_vault(store.conn(), "GLOBAL_SHARED_RULE", "tupilingo", Some("frontend"), 5).unwrap();
+    let global_recall = recall_vault(
+        store.conn(),
+        "GLOBAL_SHARED_RULE",
+        "tupilingo",
+        Some("frontend"),
+        5,
+    )
+    .unwrap();
     assert_eq!(global_recall.len(), 1);
 
     // Graphify project binding (exclusive to configured projects)
@@ -244,7 +272,14 @@ fn vault_sync_project_role_isolation_and_atomic_cas() {
     assert!(!fe_brief.contains("Graphify:"));
 
     // Skill matching (unscoped vs project-scoped)
-    let skills = skill_match(store.conn(), &vault, "need a flutter widget layout", 3, false).unwrap();
+    let skills = skill_match(
+        store.conn(),
+        &vault,
+        "need a flutter widget layout",
+        3,
+        false,
+    )
+    .unwrap();
     assert_eq!(skills[0].skill_id, "skill-flutter-ui");
     let tupi_skills = skill_match_for_project(
         store.conn(),
@@ -276,22 +311,44 @@ fn vault_sync_project_role_isolation_and_atomic_cas() {
         false,
     )
     .unwrap();
-    assert!(!default_skills.iter().any(|s| s.skill_id == "skill-flutter-ui"));
+    assert!(!default_skills
+        .iter()
+        .any(|s| s.skill_id == "skill-flutter-ui"));
     // skill_get remains unrestricted by project
     let exact = skill_get(store.conn(), &vault, "flutter-ui").unwrap();
     assert!(exact.body.as_deref().unwrap_or("").contains("Flutter UI"));
 
     // Atomic checkbox update scoped to tupilingo/frontend
-    let line = update_task_atomic(store.conn_mut(), &vault, "tupilingo", "frontend", "T-001", true).unwrap();
+    let line = update_task_atomic(
+        store.conn_mut(),
+        &vault,
+        "tupilingo",
+        "frontend",
+        "T-001",
+        true,
+    )
+    .unwrap();
     assert!(line.starts_with("- [x] T-001"));
-    let tasks_raw = fs::read_to_string(vault.join("01_projects/tupilingo/roles/frontend/tasks.md")).unwrap();
+    let tasks_raw =
+        fs::read_to_string(vault.join("01_projects/tupilingo/roles/frontend/tasks.md")).unwrap();
     assert!(tasks_raw.contains("- [x] T-001 Ajustar FEA11ALPHA"));
     assert!(tasks_raw.contains("- [ ] T-002 Outro item"));
 
     // CAS conflict detection
     let modified = tasks_raw.replace("- [ ] T-002 Outro item", "- [ ] T-002 Editado no Obsidian");
-    fs::write(vault.join("01_projects/tupilingo/roles/frontend/tasks.md"), modified).unwrap();
-    let conflict = update_task_atomic(store.conn_mut(), &vault, "tupilingo", "frontend", "T-002", true);
+    fs::write(
+        vault.join("01_projects/tupilingo/roles/frontend/tasks.md"),
+        modified,
+    )
+    .unwrap();
+    let conflict = update_task_atomic(
+        store.conn_mut(),
+        &vault,
+        "tupilingo",
+        "frontend",
+        "T-002",
+        true,
+    );
     assert!(conflict.is_err());
 
     // Atomic checkpoint append scoped to tupilingo/frontend
@@ -304,7 +361,10 @@ fn vault_sync_project_role_isolation_and_atomic_cas() {
         Some("Rodar flutter analyze"),
     )
     .unwrap();
-    assert!(handoff.to_string_lossy().replace('\\', "/").contains("01_projects/tupilingo/roles/frontend/handoff.md"));
+    assert!(handoff
+        .to_string_lossy()
+        .replace('\\', "/")
+        .contains("01_projects/tupilingo/roles/frontend/handoff.md"));
 
     let _ = fs::remove_dir_all(&ws);
     let _ = fs::remove_dir_all(&vault);

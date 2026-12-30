@@ -433,7 +433,10 @@ impl BrainStore {
         let budget = budget_tokens.max(120);
 
         let mut lines: Vec<String> = Vec::new();
-        lines.push(format!("[pctx brain | workspace={}]", self.workspace.display()));
+        lines.push(format!(
+            "[pctx brain | workspace={}]",
+            self.workspace.display()
+        ));
 
         // 1. Latest handoff
         if let Ok((title, summary, files, hashes_json)) = self.conn.query_row(

@@ -48,6 +48,9 @@ fn handoff_compiler_builds_deterministic_snapshot_within_budget() {
     assert!(art1.snapshot.estimated_tokens <= 1500);
     assert!(art1.snapshot.rho_fidelity >= 0.99);
     assert_eq!(art1.snapshot.invariants.len(), 2);
-    assert!(art1.snapshot.ast_neighborhood.contains_key("src/core/math/solver.rs"));
+    assert!(art1
+        .snapshot
+        .ast_neighborhood
+        .contains_key("src/core/math/solver.rs"));
     assert!(art1.markdown.contains("[BUILD_OK @ turn 8]"));
 }

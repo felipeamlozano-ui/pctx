@@ -773,6 +773,9 @@ public:
         assert!(data.imports.iter().any(|i| i.module_path == "engine.hpp"));
         assert!(data.definitions.iter().any(|d| d.name == "Engine"));
         assert!(data.definitions.iter().any(|d| d.name == "run"));
-        assert!(data.calls.iter().any(|c| c.callee == "initialize_subsystem"));
+        assert!(data
+            .calls
+            .iter()
+            .any(|c| c.callee == "initialize_subsystem"));
     }
 }

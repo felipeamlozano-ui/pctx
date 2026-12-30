@@ -404,7 +404,10 @@ pub fn query_callers(conn: &Connection, symbol: &str, limit: usize) -> Result<Ve
         )
         .map_err(|e| db_err("prepare query_callers", e))?;
     let rows = stmt
-        .query_map(params![symbol, suffix_pattern, dot_pattern, lim], row_to_edge)
+        .query_map(
+            params![symbol, suffix_pattern, dot_pattern, lim],
+            row_to_edge,
+        )
         .map_err(|e| db_err("exec query_callers", e))?;
     Ok(rows.flatten().collect())
 }
@@ -426,7 +429,10 @@ pub fn query_callees(conn: &Connection, symbol: &str, limit: usize) -> Result<Ve
         )
         .map_err(|e| db_err("prepare query_callees", e))?;
     let rows = stmt
-        .query_map(params![symbol, suffix_pattern, dot_pattern, lim], row_to_edge)
+        .query_map(
+            params![symbol, suffix_pattern, dot_pattern, lim],
+            row_to_edge,
+        )
         .map_err(|e| db_err("exec query_callees", e))?;
     Ok(rows.flatten().collect())
 }
@@ -507,7 +513,12 @@ fn is_test_path(path: &str) -> bool {
 
 pub fn query_tests_for(conn: &Connection, target: &str, limit: usize) -> Result<Vec<String>> {
     let mut tests: HashSet<String> = HashSet::new();
-    let impact_edges = query_impact(conn, &[target.to_string()], 3, limit.saturating_mul(4).max(32))?;
+    let impact_edges = query_impact(
+        conn,
+        &[target.to_string()],
+        3,
+        limit.saturating_mul(4).max(32),
+    )?;
     for edge in impact_edges {
         if is_test_path(&edge.from_path) {
             tests.insert(edge.from_path);

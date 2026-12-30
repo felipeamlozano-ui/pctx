@@ -18,7 +18,12 @@ impl Stage for ContractStage {
             return Ok(Applied::Skipped);
         }
 
-        let header = ctx.profile.contract_header.chars().take(600).collect::<String>();
+        let header = ctx
+            .profile
+            .contract_header
+            .chars()
+            .take(600)
+            .collect::<String>();
         intent.raw = format!("{}\n{}", intent.raw, header);
         Ok(Applied::Modified)
     }

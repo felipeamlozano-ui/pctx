@@ -66,10 +66,7 @@ fn incremental_indexing_covers_py_dart_js_rs_and_skips_ignored() {
         "node_modules/ignored.js",
         "export function shouldNotBeIndexed() {}\n",
     );
-    ws.write(
-        ".dart_tool/generated.dart",
-        "class GeneratedIgnored {}\n",
-    );
+    ws.write(".dart_tool/generated.dart", "class GeneratedIgnored {}\n");
 
     let mut store = BrainStore::open(&ws.path).unwrap();
     let stats1 = store.index_workspace().unwrap();
@@ -82,12 +79,36 @@ fn incremental_indexing_covers_py_dart_js_rs_and_skips_ignored() {
     assert_eq!(stats2.reindexed_files, 0);
 
     // Verify all 4 languages are searchable
-    assert!(!store.recall("verify_session_token", RecallKind::Symbol, 5, true).unwrap().symbols.is_empty());
-    assert!(!store.recall("TupiLessonCard", RecallKind::Symbol, 5, true).unwrap().symbols.is_empty());
-    assert!(!store.recall("dispatchAgentTask", RecallKind::Symbol, 5, true).unwrap().symbols.is_empty());
-    assert!(!store.recall("compute_bm25_rank", RecallKind::Symbol, 5, true).unwrap().symbols.is_empty());
-    assert!(store.recall("shouldNotBeIndexed", RecallKind::Symbol, 5, true).unwrap().symbols.is_empty());
-    assert!(store.recall("GeneratedIgnored", RecallKind::Symbol, 5, true).unwrap().symbols.is_empty());
+    assert!(!store
+        .recall("verify_session_token", RecallKind::Symbol, 5, true)
+        .unwrap()
+        .symbols
+        .is_empty());
+    assert!(!store
+        .recall("TupiLessonCard", RecallKind::Symbol, 5, true)
+        .unwrap()
+        .symbols
+        .is_empty());
+    assert!(!store
+        .recall("dispatchAgentTask", RecallKind::Symbol, 5, true)
+        .unwrap()
+        .symbols
+        .is_empty());
+    assert!(!store
+        .recall("compute_bm25_rank", RecallKind::Symbol, 5, true)
+        .unwrap()
+        .symbols
+        .is_empty());
+    assert!(store
+        .recall("shouldNotBeIndexed", RecallKind::Symbol, 5, true)
+        .unwrap()
+        .symbols
+        .is_empty());
+    assert!(store
+        .recall("GeneratedIgnored", RecallKind::Symbol, 5, true)
+        .unwrap()
+        .symbols
+        .is_empty());
 
     // Incremental single-file update
     ws.write(
@@ -95,7 +116,11 @@ fn incremental_indexing_covers_py_dart_js_rs_and_skips_ignored() {
         "class AuthService:\n    def refresh_oauth_token(self) -> str:\n        return 'ok'\n",
     );
     assert!(store.index_file(&ws.path.join("app.py")).unwrap());
-    assert!(!store.recall("refresh_oauth_token", RecallKind::Symbol, 5, true).unwrap().symbols.is_empty());
+    assert!(!store
+        .recall("refresh_oauth_token", RecallKind::Symbol, 5, true)
+        .unwrap()
+        .symbols
+        .is_empty());
 }
 
 #[test]
@@ -122,7 +147,9 @@ fn memory_and_symbol_ranking_stay_strictly_separated() {
         })
         .unwrap();
 
-    let res = store.recall("session token", RecallKind::Both, 5, true).unwrap();
+    let res = store
+        .recall("session token", RecallKind::Both, 5, true)
+        .unwrap();
     assert_eq!(res.memories.len(), 1);
     assert_eq!(res.memories[0].title, "Session token rotation");
     assert_eq!(res.symbols.len(), 5);
@@ -154,7 +181,10 @@ fn detects_stale_memory_after_related_file_changes() {
     assert!(fresh.memories[0].stale_reasons.is_empty());
 
     // Modify file (and sleep briefly or change size so mtime/size/hash definitely differ)
-    ws.write("src/lib.rs", "pub fn alpha() -> i32 { 42 }\npub fn beta() {}\n");
+    ws.write(
+        "src/lib.rs",
+        "pub fn alpha() -> i32 { 42 }\npub fn beta() {}\n",
+    );
 
     let stale = store.recall("Alpha", RecallKind::Memory, 5, true).unwrap();
     assert_eq!(stale.memories.len(), 1);
@@ -367,15 +397,25 @@ fn browser_guard_blocks_large_scripts_and_heavy_models() {
             "args": { "function": "() => 1" }
         }
     });
-    pctx_core::brain::hook::record_browser_tool_outcome(&cb_payload, Some("Could not connect to Chrome"));
+    pctx_core::brain::hook::record_browser_tool_outcome(
+        &cb_payload,
+        Some("Could not connect to Chrome"),
+    );
     assert!(evaluate_browser_guard(&cb_payload, 4096).is_none());
-    pctx_core::brain::hook::record_browser_tool_outcome(&cb_payload, Some("context deadline exceeded"));
+    pctx_core::brain::hook::record_browser_tool_outcome(
+        &cb_payload,
+        Some("context deadline exceeded"),
+    );
     let deny_cb = evaluate_browser_guard(&cb_payload, 4096).unwrap();
     assert_eq!(deny_cb["decision"], "deny");
 
     // Clean up temp hook state files
-    let _ = std::fs::remove_file(std::env::temp_dir().join(format!("pctx_hook_state_{wf_session}.json")));
-    let _ = std::fs::remove_file(std::env::temp_dir().join(format!("pctx_hook_state_{cb_session}.json")));
+    let _ = std::fs::remove_file(
+        std::env::temp_dir().join(format!("pctx_hook_state_{wf_session}.json")),
+    );
+    let _ = std::fs::remove_file(
+        std::env::temp_dir().join(format!("pctx_hook_state_{cb_session}.json")),
+    );
 
     // agy-fast cwd guard
     let deny_cwd = pctx_core::brain::hook::evaluate_agy_fast_cwd_guard(&json!({
@@ -556,7 +596,11 @@ fn read_guard_includes_ast_outline_and_cmd_guard_blocks_dumps() {
     .is_none());
 
     // Missing file allowed (no crash)
-    let missing = ws.path.join("does_not_exist.rs").to_string_lossy().to_string();
+    let missing = ws
+        .path
+        .join("does_not_exist.rs")
+        .to_string_lossy()
+        .to_string();
     assert!(evaluate_read_guard(
         &json!({ "toolCall": { "name": "read_file", "args": { "Path": missing } } }),
         250
@@ -679,7 +723,10 @@ fn read_guard_includes_ast_outline_and_cmd_guard_blocks_dumps() {
 fn mcp_recall_and_remember_require_valid_workspace() {
     let ws = TempWorkspace::new("mcp_ws");
     ws.write(".git/HEAD", "ref: refs/heads/main\n");
-    ws.write("src/lib.rs", "pub fn verify_workspace_param() -> bool { true }\n");
+    ws.write(
+        "src/lib.rs",
+        "pub fn verify_workspace_param() -> bool { true }\n",
+    );
 
     let rules_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../rules");
     let bogus_default = std::env::temp_dir();
@@ -717,7 +764,10 @@ fn mcp_recall_and_remember_require_valid_workspace() {
         &bogus_default,
         &rules_dir,
     );
-    assert!(ok_rem["content"][0]["text"].as_str().unwrap().contains("\"ok\":true"));
+    assert!(ok_rem["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("\"ok\":true"));
 
     let ok_rec = dispatch_tool(
         "pctx_recall",
@@ -797,6 +847,9 @@ fn edit_file_retry_guard_and_case_insensitive_override() {
         .unwrap()
         .contains("apply_edits"));
     // Reset on success
-    assert!(pctx_core::brain::hook::record_edit_file_outcome(&payload, Some("src/main.rs"), None).is_none());
+    assert!(
+        pctx_core::brain::hook::record_edit_file_outcome(&payload, Some("src/main.rs"), None)
+            .is_none()
+    );
     let _ = std::fs::remove_file(std::env::temp_dir().join(format!("pctx_hook_state_{sid}.json")));
 }

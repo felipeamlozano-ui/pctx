@@ -78,9 +78,27 @@ fn drift_is_zero_within_anchor_window() {
     };
     let scorer = ContextScorer::new(cfg);
     let history = vec![
-        make_turn(1, 2000, &["src/a.rs"], &["fn_a"], &["parse"], &[], &[], false),
+        make_turn(
+            1,
+            2000,
+            &["src/a.rs"],
+            &["fn_a"],
+            &["parse"],
+            &[],
+            &[],
+            false,
+        ),
         make_turn(2, 4000, &["src/b.rs"], &["fn_b"], &["lex"], &[], &[], false),
-        make_turn(3, 6000, &["src/c.rs"], &["fn_c"], &["emit"], &[], &[], false),
+        make_turn(
+            3,
+            6000,
+            &["src/c.rs"],
+            &["fn_c"],
+            &["emit"],
+            &[],
+            &[],
+            false,
+        ),
     ];
     assert_eq!(scorer.d_drift(&history), 0.0);
 }
@@ -183,7 +201,10 @@ fn solver_triggers_reset_now_on_error_thrashing() {
 
     let mut history = Vec::new();
     for t in 1..=7 {
-        let diag = format!("error[E0308]: mismatched types at src/core/solver.rs:{}:12 expected f64 found usize", 40 + t);
+        let diag = format!(
+            "error[E0308]: mismatched types at src/core/solver.rs:{}:12 expected f64 found usize",
+            40 + t
+        );
         history.push(make_turn(
             t,
             15_000 + t * 1_000,

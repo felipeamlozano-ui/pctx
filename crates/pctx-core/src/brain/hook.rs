@@ -124,7 +124,11 @@ pub fn run_session_start_hook_with_vault(
 
     let role = role_opt
         .map(ToString::to_string)
-        .or_else(|| std::env::var("PCTX_ROLE").ok().filter(|s| !s.trim().is_empty()))
+        .or_else(|| {
+            std::env::var("PCTX_ROLE")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        })
         .unwrap_or_else(|| "orchestrator".to_string());
 
     let vdir = resolve_vault_dir(None);
@@ -295,7 +299,11 @@ pub fn run_checkpoint(
         let role = stdin_json
             .and_then(|v| v.get("role").and_then(Value::as_str))
             .map(ToString::to_string)
-            .or_else(|| std::env::var("PCTX_ROLE").ok().filter(|s| !s.trim().is_empty()))
+            .or_else(|| {
+                std::env::var("PCTX_ROLE")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            })
             .unwrap_or_else(|| "orchestrator".to_string());
         let project = resolve_project(
             &vdir,
@@ -331,7 +339,10 @@ fn is_sensitive_basename(raw_base: &str) -> bool {
         || lower.ends_with(".pfx")
         || lower.ends_with(".jks")
         || lower.ends_with(".keystore")
-        || matches!(lower.as_str(), "id_rsa" | "id_ed25519" | "id_dsa" | "id_ecdsa")
+        || matches!(
+            lower.as_str(),
+            "id_rsa" | "id_ed25519" | "id_dsa" | "id_ecdsa"
+        )
 }
 
 fn is_sensitive_path(path: &Path) -> bool {
@@ -560,7 +571,12 @@ fn parse_git_subcommand(tokens: &[(String, bool)]) -> Option<(String, &[(String,
     let mut i = 1usize;
     while i < tokens.len() {
         let (tok, is_q) = &tokens[i];
-        if !*is_q && matches!(tok.as_str(), "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace") {
+        if !*is_q
+            && matches!(
+                tok.as_str(),
+                "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace"
+            )
+        {
             i += 2;
             continue;
         }
@@ -580,7 +596,10 @@ fn is_rev_colon_path(tok: &str) -> bool {
         && bytes[1] == b':'
         && (bytes[2] == b'\\' || bytes[2] == b'/');
     let lower = tok.to_ascii_lowercase();
-    tok.contains(':') && !is_win_drive && !lower.starts_with("http://") && !lower.starts_with("https://")
+    tok.contains(':')
+        && !is_win_drive
+        && !lower.starts_with("http://")
+        && !lower.starts_with("https://")
 }
 
 fn is_unbounded_git_show_segment(tokens: &[(String, bool)]) -> bool {
@@ -607,7 +626,8 @@ fn is_unbounded_git_diff_segment(tokens: &[(String, bool)]) -> bool {
     }
     // Any non-flag positional token (path or rev range) counts as bounded;
     // pure flags like `-U3`, `--no-color`, `--cached`, `--staged` do not.
-    args.iter().all(|(tok, is_q)| !*is_q && tok.starts_with('-'))
+    args.iter()
+        .all(|(tok, is_q)| !*is_q && tok.starts_with('-'))
 }
 
 /// Evaluates a PreToolUse `read_file`/`view_file` payload.
@@ -686,8 +706,8 @@ pub fn evaluate_read_guard(stdin_json: &Value, cap: usize) -> Option<Value> {
     };
 
     let sample_len = bytes.len().min(8192);
-    let looks_binary = bytes[..sample_len].contains(&0)
-        || (bytes.len() > 256 * 1024 && line_count <= 2);
+    let looks_binary =
+        bytes[..sample_len].contains(&0) || (bytes.len() > 256 * 1024 && line_count <= 2);
     if looks_binary && !(start_opt.is_some() && end_opt.is_some()) {
         return Some(json!({
             "decision": "deny",
@@ -817,7 +837,10 @@ pub fn compact_git_snapshot(workspace: &Path) -> String {
             changed.len() - 5
         )
     } else if !changed.is_empty() {
-        format!("[git | branch={branch} | changed={}: {sample}]", changed.len())
+        format!(
+            "[git | branch={branch} | changed={}: {sample}]",
+            changed.len()
+        )
     } else {
         format!("[git | branch={branch} | clean]")
     }
@@ -1058,10 +1081,7 @@ pub fn evaluate_browser_guard(stdin_json: &Value, max_script_bytes: usize) -> Op
     }
 
     if tool_name == "mcp_chrome_devtools_wait_for" {
-        let timeout_ms = input
-            .get("timeout")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
+        let timeout_ms = input.get("timeout").and_then(Value::as_u64).unwrap_or(0);
         if timeout_ms > 15_000 {
             return Some(json!({
                 "decision": "deny",

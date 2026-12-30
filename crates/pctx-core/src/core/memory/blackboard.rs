@@ -371,7 +371,8 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!("pctx_bb_{label}_{}_{nanos}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("pctx_bb_{label}_{}_{nanos}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir

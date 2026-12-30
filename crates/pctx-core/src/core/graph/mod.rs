@@ -18,8 +18,8 @@ use crate::types::{PctxError, Result};
 
 use self::extractor::{extract_file_graph, is_supported_code_file, FileGraphData};
 use self::pagerank::build_and_rank;
-pub use self::resolver::ResolvedEdge;
 use self::resolver::resolve_workspace_edges;
+pub use self::resolver::ResolvedEdge;
 use self::store::{
     delete_stale_files, load_all_file_graphs, query_callees, query_callers, query_impact,
     query_tests_for, replace_resolved_edges, save_file_graph,
@@ -187,8 +187,12 @@ pub fn query_workspace_graph(
 fn ensure_synced_graph_db(workspace: &Path) -> Result<Connection> {
     let engine = CodeGraphEngine::for_workspace(workspace);
     let _ = engine.index.refresh(workspace);
-    open_graph_db(workspace)
-        .ok_or_else(|| PctxError::Config(format!("failed to open graph db at {}", workspace.join(".pctx/brain.db").display())))
+    open_graph_db(workspace).ok_or_else(|| {
+        PctxError::Config(format!(
+            "failed to open graph db at {}",
+            workspace.join(".pctx/brain.db").display()
+        ))
+    })
 }
 
 pub fn query_workspace_callers(
@@ -257,7 +261,9 @@ mod tests {
 
         let callers = query_workspace_callers(&ws, "compute_tax", 10).unwrap();
         assert!(
-            callers.iter().any(|e| e.from_path.ends_with("src/service.rs")),
+            callers
+                .iter()
+                .any(|e| e.from_path.ends_with("src/service.rs")),
             "expected service.rs to call compute_tax, got: {callers:?}"
         );
 
@@ -269,7 +275,9 @@ mod tests {
 
         let impact = query_workspace_impact(&ws, "compute_tax", 3).unwrap();
         assert!(
-            impact.iter().any(|e| e.from_path.ends_with("src/service.rs")),
+            impact
+                .iter()
+                .any(|e| e.from_path.ends_with("src/service.rs")),
             "expected impact to include service.rs, got: {impact:?}"
         );
 

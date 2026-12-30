@@ -510,8 +510,7 @@ fn glob_match_chars(p: &[char], t: &[char]) -> bool {
                     return false;
                 }
                 // Trailing or inline `**`
-                glob_match_chars(&p[idx..], t)
-                    || (!t.is_empty() && glob_match_chars(p, &t[1..]))
+                glob_match_chars(&p[idx..], t) || (!t.is_empty() && glob_match_chars(p, &t[1..]))
             } else {
                 // Single `*` matches zero or more non-`/` characters
                 glob_match_chars(&p[1..], t)

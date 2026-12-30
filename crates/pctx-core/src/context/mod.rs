@@ -14,8 +14,7 @@ use crate::compiler::Compiler;
 use crate::core::ast::{AstCache, AstSkeletonizer, Blake3Hash};
 use crate::core::handoff::{HandoffArtifact, HandoffCompiler, HandoffInput};
 use crate::core::math::{
-    ContextScorer, HealthBreakdown, OptimalHorizonSolver, ScorerConfig, SolverOutput,
-    TurnTelemetry,
+    ContextScorer, HealthBreakdown, OptimalHorizonSolver, ScorerConfig, SolverOutput, TurnTelemetry,
 };
 use crate::core::packer::{
     ContextCandidate, ContextPacker, DegradationLevel, KvPrefixPacker, PackerConfig, SelectedUnit,
@@ -195,7 +194,17 @@ fn contains_term_icase(haystack: &str, term: &str) -> bool {
 fn is_text_ext(path: &Path) -> bool {
     matches!(
         path.extension().and_then(|e| e.to_str()).unwrap_or(""),
-        "rs" | "py" | "dart" | "ts" | "tsx" | "js" | "jsx" | "md" | "toml" | "json" | "yaml" | "yml"
+        "rs" | "py"
+            | "dart"
+            | "ts"
+            | "tsx"
+            | "js"
+            | "jsx"
+            | "md"
+            | "toml"
+            | "json"
+            | "yaml"
+            | "yml"
     )
 }
 
@@ -381,31 +390,34 @@ pub fn prepare(prompt: &str, ctx: &Ctx) -> Result<PreparedPackage> {
         .map(|e| format!("{} ({}B)", e.path, e.bytes))
         .collect();
 
-    log_metric(&ctx.workspace, &RunMetric {
-        timestamp_ms: now_ms(),
-        op: "prepare".to_string(),
-        profile: ctx.profile.active_profile.clone(),
-        raw_bytes: prompt.len(),
-        refined_bytes: compiled.intent.raw.len(),
-        context_bytes: context_summary.len(),
-        total_repo_bytes,
-        saved_pct,
-        manifest: compiled.intent.manifest.clone(),
-        duration_ms: started.elapsed().as_millis(),
-        prompt_preview: preview_str(prompt, 160),
-        refined_preview: preview_str(&compiled.intent.raw, 240),
-        total_repo_files,
-        selected_files: kept.len(),
-        selected_paths,
-        redactions: compiled.intent.placeholders.len(),
-        facts_count: compiled.intent.facts.len(),
-        budget_bytes: ctx.profile.budget_bytes,
-        health_score: None,
-        n_star: None,
-        remaining_turns: None,
-        dominant_factor: None,
-        prefix_cache_hit_ratio: Some(prefix_cache_hit_ratio),
-    });
+    log_metric(
+        &ctx.workspace,
+        &RunMetric {
+            timestamp_ms: now_ms(),
+            op: "prepare".to_string(),
+            profile: ctx.profile.active_profile.clone(),
+            raw_bytes: prompt.len(),
+            refined_bytes: compiled.intent.raw.len(),
+            context_bytes: context_summary.len(),
+            total_repo_bytes,
+            saved_pct,
+            manifest: compiled.intent.manifest.clone(),
+            duration_ms: started.elapsed().as_millis(),
+            prompt_preview: preview_str(prompt, 160),
+            refined_preview: preview_str(&compiled.intent.raw, 240),
+            total_repo_files,
+            selected_files: kept.len(),
+            selected_paths,
+            redactions: compiled.intent.placeholders.len(),
+            facts_count: compiled.intent.facts.len(),
+            budget_bytes: ctx.profile.budget_bytes,
+            health_score: None,
+            n_star: None,
+            remaining_turns: None,
+            dominant_factor: None,
+            prefix_cache_hit_ratio: Some(prefix_cache_hit_ratio),
+        },
+    );
 
     Ok(PreparedPackage {
         refined_prompt: compiled.intent.raw,
@@ -421,7 +433,12 @@ pub fn prepare(prompt: &str, ctx: &Ctx) -> Result<PreparedPackage> {
     })
 }
 
-pub fn expand_file(workspace: &Path, rel_path: &str, start_line: usize, max_lines: usize) -> Result<String> {
+pub fn expand_file(
+    workspace: &Path,
+    rel_path: &str,
+    start_line: usize,
+    max_lines: usize,
+) -> Result<String> {
     let started = Instant::now();
     let rel = Path::new(rel_path);
     if rel.is_absolute()
@@ -448,31 +465,34 @@ pub fn expand_file(workspace: &Path, rel_path: &str, start_line: usize, max_line
     } else {
         0.0
     };
-    log_metric(workspace, &RunMetric {
-        timestamp_ms: now_ms(),
-        op: "expand".to_string(),
-        profile: "on-demand".to_string(),
-        raw_bytes: rel_path.len(),
-        refined_bytes: 0,
-        context_bytes: out.len(),
-        total_repo_bytes: total,
-        saved_pct,
-        manifest: Default::default(),
-        duration_ms: started.elapsed().as_millis(),
-        prompt_preview: format!("{rel_path}:L{start_line}+{max_lines}"),
-        refined_preview: preview_str(&out, 200),
-        total_repo_files: 1,
-        selected_files: 1,
-        selected_paths: vec![format!("{rel_path} ({total}B)")],
-        redactions: 0,
-        facts_count: 0,
-        budget_bytes: 0,
-        health_score: None,
-        n_star: None,
-        remaining_turns: None,
-        dominant_factor: None,
-        prefix_cache_hit_ratio: None,
-    });
+    log_metric(
+        workspace,
+        &RunMetric {
+            timestamp_ms: now_ms(),
+            op: "expand".to_string(),
+            profile: "on-demand".to_string(),
+            raw_bytes: rel_path.len(),
+            refined_bytes: 0,
+            context_bytes: out.len(),
+            total_repo_bytes: total,
+            saved_pct,
+            manifest: Default::default(),
+            duration_ms: started.elapsed().as_millis(),
+            prompt_preview: format!("{rel_path}:L{start_line}+{max_lines}"),
+            refined_preview: preview_str(&out, 200),
+            total_repo_files: 1,
+            selected_files: 1,
+            selected_paths: vec![format!("{rel_path} ({total}B)")],
+            redactions: 0,
+            facts_count: 0,
+            budget_bytes: 0,
+            health_score: None,
+            n_star: None,
+            remaining_turns: None,
+            dominant_factor: None,
+            prefix_cache_hit_ratio: None,
+        },
+    );
     Ok(out)
 }
 
@@ -569,31 +589,34 @@ pub fn log_restore_metric(
     placeholders: usize,
     duration_ms: u128,
 ) {
-    log_metric(workspace, &RunMetric {
-        timestamp_ms: now_ms(),
-        op: "restore".to_string(),
-        profile: profile.to_string(),
-        raw_bytes: input_bytes,
-        refined_bytes: output_bytes,
-        context_bytes: output_bytes,
-        total_repo_bytes: input_bytes,
-        saved_pct: 0.0,
-        manifest: Default::default(),
-        duration_ms,
-        prompt_preview: format!("restore {placeholders} placeholder(s)"),
-        refined_preview: format!("{input_bytes}B -> {output_bytes}B"),
-        total_repo_files: 0,
-        selected_files: 0,
-        selected_paths: Vec::new(),
-        redactions: placeholders,
-        facts_count: 0,
-        budget_bytes: 0,
-        health_score: None,
-        n_star: None,
-        remaining_turns: None,
-        dominant_factor: None,
-        prefix_cache_hit_ratio: None,
-    });
+    log_metric(
+        workspace,
+        &RunMetric {
+            timestamp_ms: now_ms(),
+            op: "restore".to_string(),
+            profile: profile.to_string(),
+            raw_bytes: input_bytes,
+            refined_bytes: output_bytes,
+            context_bytes: output_bytes,
+            total_repo_bytes: input_bytes,
+            saved_pct: 0.0,
+            manifest: Default::default(),
+            duration_ms,
+            prompt_preview: format!("restore {placeholders} placeholder(s)"),
+            refined_preview: format!("{input_bytes}B -> {output_bytes}B"),
+            total_repo_files: 0,
+            selected_files: 0,
+            selected_paths: Vec::new(),
+            redactions: placeholders,
+            facts_count: 0,
+            budget_bytes: 0,
+            health_score: None,
+            n_star: None,
+            remaining_turns: None,
+            dominant_factor: None,
+            prefix_cache_hit_ratio: None,
+        },
+    );
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -622,7 +645,11 @@ pub fn record_session_turn(workspace: &Path, mut turn: TurnTelemetry) -> Result<
     let runs_dir = workspace.join("runs");
     fs::create_dir_all(&runs_dir)?;
     let session_path = runs_dir.join("session.jsonl");
-    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(session_path) {
+    if let Ok(mut f) = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(session_path)
+    {
         if let Ok(mut line) = serde_json::to_string(&turn) {
             line.push('\n');
             let _ = f.write_all(line.as_bytes());
@@ -658,7 +685,10 @@ pub fn record_session_turn(workspace: &Path, mut turn: TurnTelemetry) -> Result<
             saved_pct: 0.0,
             manifest: Default::default(),
             duration_ms: started.elapsed().as_millis(),
-            prompt_preview: format!("turn {} | H={:.2} | N*={}", breakdown.turn, breakdown.health_score, solver_out.n_star),
+            prompt_preview: format!(
+                "turn {} | H={:.2} | N*={}",
+                breakdown.turn, breakdown.health_score, solver_out.n_star
+            ),
             refined_preview: format!("dom={dom} remaining={remaining}"),
             total_repo_files: turn.active_files.len(),
             selected_files: turn.active_files.len(),
@@ -801,7 +831,10 @@ mod tests {
         fs::write(base.join("secret.txt"), "top secret\n").unwrap();
 
         let err = expand_file(&ws, "../secret.txt", 1, 10).unwrap_err();
-        assert!(matches!(err, PctxError::PathEscape(_)), "unexpected err: {err}");
+        assert!(
+            matches!(err, PctxError::PathEscape(_)),
+            "unexpected err: {err}"
+        );
 
         let _ = fs::remove_dir_all(&base);
     }
@@ -823,7 +856,10 @@ mod tests {
         symlink(&secret, ws.join("escape.txt")).unwrap();
 
         let err = expand_file(&ws, "escape.txt", 1, 10).unwrap_err();
-        assert!(matches!(err, PctxError::PathEscape(_)), "unexpected err: {err}");
+        assert!(
+            matches!(err, PctxError::PathEscape(_)),
+            "unexpected err: {err}"
+        );
 
         let _ = fs::remove_dir_all(&base);
     }

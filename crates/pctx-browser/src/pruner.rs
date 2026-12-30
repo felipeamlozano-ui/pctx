@@ -293,18 +293,18 @@ fn clean_inline(s: &str, max_chars: usize) -> String {
     if collapsed.chars().count() <= max_chars {
         collapsed
     } else {
-        let mut out: String = collapsed.chars().take(max_chars.saturating_sub(1)).collect();
+        let mut out: String = collapsed
+            .chars()
+            .take(max_chars.saturating_sub(1))
+            .collect();
         out.push('…');
         out
     }
 }
 
 fn is_empty_wrapper(node: &AxNode) -> bool {
-    let has_text = !node.name.trim().is_empty()
-        || node
-            .value
-            .as_deref()
-            .is_some_and(|v| !v.trim().is_empty());
+    let has_text =
+        !node.name.trim().is_empty() || node.value.as_deref().is_some_and(|v| !v.trim().is_empty());
     matches!(node.role, AxRole::Generic) && !has_text && !node.aria_invalid
 }
 
@@ -553,7 +553,11 @@ pub fn diff_delta(before: &PrunedSnapshot, after: &PrunedSnapshot, max_tokens: u
     if lines.is_empty() {
         // Fallback to compact current snapshot if nothing structurally changed.
         return enforce_budget(
-            &after.text.lines().map(ToOwned::to_owned).collect::<Vec<_>>(),
+            &after
+                .text
+                .lines()
+                .map(ToOwned::to_owned)
+                .collect::<Vec<_>>(),
             max_bytes,
         )
         .0;
@@ -640,7 +644,11 @@ mod tests {
             backend_dom_node_id: None,
             css_fallback: None,
             xpath_fallback: None,
-            children: vec![AxNode::interactive(AxRole::Button, "Ignored Child", Some(3))],
+            children: vec![AxNode::interactive(
+                AxRole::Button,
+                "Ignored Child",
+                Some(3),
+            )],
         });
 
         // Meaningful heading + alert
@@ -656,7 +664,10 @@ mod tests {
             AxNode::interactive(AxRole::Combobox, "Status", Some(102))
                 .with_value("Pending")
                 .with_invalid(true)
-                .with_fallbacks(Some("select[name=status]"), Some("//select[@name='status']")),
+                .with_fallbacks(
+                    Some("select[name=status]"),
+                    Some("//select[@name='status']"),
+                ),
             AxNode::interactive(AxRole::Checkbox, "Select All", Some(103)).with_checked(true),
             AxNode::interactive(AxRole::Button, "Approve Selected", Some(104))
                 .with_fallbacks(Some(".btn-approve"), Some("//button[text()='Approve']")),

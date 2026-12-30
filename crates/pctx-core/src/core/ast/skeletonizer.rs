@@ -51,7 +51,10 @@ impl AstSkeletonizer {
         content: &str,
         cache: &AstCache,
     ) -> Result<Arc<SkeletonOutput>> {
-        let key = (blake3_hash(content.as_bytes()), RepresentationMode::AstSkeleton);
+        let key = (
+            blake3_hash(content.as_bytes()),
+            RepresentationMode::AstSkeleton,
+        );
         if let Some(hit) = cache.get(&key) {
             return Ok(hit);
         }
@@ -188,11 +191,7 @@ fn is_symbol_kind(kind: &str) -> bool {
 fn is_body_kind(kind: &str) -> bool {
     matches!(
         kind,
-        "block"
-            | "statement_block"
-            | "compound_statement"
-            | "function_body"
-            | "class_body"
+        "block" | "statement_block" | "compound_statement" | "function_body" | "class_body"
     )
 }
 

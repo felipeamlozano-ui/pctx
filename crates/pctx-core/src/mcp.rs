@@ -404,7 +404,9 @@ pub fn dispatch_tool(name: &str, args: &Value, default_ws: &Path, rules_dir: &Pa
                 match BrainStore::open_readonly(&ws)
                     .and_then(|s| recall_vault(s.conn(), query, &project, role, limit))
                 {
-                    Ok(hits) => text_result(&serde_json::to_string_pretty(&hits).unwrap_or_default()),
+                    Ok(hits) => {
+                        text_result(&serde_json::to_string_pretty(&hits).unwrap_or_default())
+                    }
                     Err(e) => text_result(&format!("error: {e}")),
                 }
             } else {
@@ -423,7 +425,10 @@ pub fn dispatch_tool(name: &str, args: &Value, default_ws: &Path, rules_dir: &Pa
                         if !vhits.is_empty() {
                             out.push_str("\n## Vault\n");
                             for h in vhits {
-                                out.push_str(&format!("[{}] {} — {}\n", h.scope, h.doc_path, h.summary));
+                                out.push_str(&format!(
+                                    "[{}] {} — {}\n",
+                                    h.scope, h.doc_path, h.summary
+                                ));
                             }
                         }
                         text_result(&out)
@@ -442,9 +447,9 @@ pub fn dispatch_tool(name: &str, args: &Value, default_ws: &Path, rules_dir: &Pa
             let full = args.get("full").and_then(Value::as_bool).unwrap_or(false);
             let vdir = resolve_vault_dir(None);
             let project = resolve_project(&vdir, &ws, args.get("project").and_then(Value::as_str));
-            match BrainStore::open_readonly(&ws)
-                .and_then(|s| skill_match_for_project(s.conn(), &vdir, prompt, Some(&project), k, full))
-            {
+            match BrainStore::open_readonly(&ws).and_then(|s| {
+                skill_match_for_project(s.conn(), &vdir, prompt, Some(&project), k, full)
+            }) {
                 Ok(hits) => text_result(&serde_json::to_string_pretty(&hits).unwrap_or_default()),
                 Err(e) => text_result(&format!("error: {e}")),
             }
@@ -737,40 +742,68 @@ pub fn dispatch_tool(name: &str, args: &Value, default_ws: &Path, rules_dir: &Pa
                 "recall" => dispatch_tool("pctx_recall", args, default_ws, rules_dir),
                 "expand" => dispatch_tool("pctx_expand", args, default_ws, rules_dir),
                 "skeleton" => {
-                    let path = args.get("path").or_else(|| args.get("target")).and_then(Value::as_str).unwrap_or("");
+                    let path = args
+                        .get("path")
+                        .or_else(|| args.get("target"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
                     match skeletonize_workspace_file(&ws, path) {
                         Ok(skel) => text_result(&skel),
                         Err(e) => text_result(&format!("error: {e}")),
                     }
                 }
                 "callers" => {
-                    let target = args.get("target").or_else(|| args.get("query")).and_then(Value::as_str).unwrap_or("");
+                    let target = args
+                        .get("target")
+                        .or_else(|| args.get("query"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
                     let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(20) as usize;
                     match query_workspace_callers(&ws, target, limit) {
-                        Ok(edges) => text_result(&serde_json::to_string_pretty(&edges).unwrap_or_default()),
+                        Ok(edges) => {
+                            text_result(&serde_json::to_string_pretty(&edges).unwrap_or_default())
+                        }
                         Err(e) => text_result(&format!("error: {e}")),
                     }
                 }
                 "callees" => {
-                    let target = args.get("target").or_else(|| args.get("query")).and_then(Value::as_str).unwrap_or("");
+                    let target = args
+                        .get("target")
+                        .or_else(|| args.get("query"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
                     let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(20) as usize;
                     match query_workspace_callees(&ws, target, limit) {
-                        Ok(edges) => text_result(&serde_json::to_string_pretty(&edges).unwrap_or_default()),
+                        Ok(edges) => {
+                            text_result(&serde_json::to_string_pretty(&edges).unwrap_or_default())
+                        }
                         Err(e) => text_result(&format!("error: {e}")),
                     }
                 }
                 "impact" => {
-                    let target = args.get("target").or_else(|| args.get("query")).and_then(Value::as_str).unwrap_or("");
+                    let target = args
+                        .get("target")
+                        .or_else(|| args.get("query"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
                     let depth = args.get("depth").and_then(Value::as_u64).unwrap_or(3) as usize;
                     match query_workspace_impact(&ws, target, depth) {
-                        Ok(edges) => text_result(&serde_json::to_string_pretty(&edges).unwrap_or_default()),
+                        Ok(edges) => {
+                            text_result(&serde_json::to_string_pretty(&edges).unwrap_or_default())
+                        }
                         Err(e) => text_result(&format!("error: {e}")),
                     }
                 }
                 "tests" => {
-                    let target = args.get("target").or_else(|| args.get("query")).and_then(Value::as_str).unwrap_or("");
+                    let target = args
+                        .get("target")
+                        .or_else(|| args.get("query"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
                     match query_workspace_tests_for(&ws, target) {
-                        Ok(tests) => text_result(&serde_json::to_string_pretty(&tests).unwrap_or_default()),
+                        Ok(tests) => {
+                            text_result(&serde_json::to_string_pretty(&tests).unwrap_or_default())
+                        }
                         Err(e) => text_result(&format!("error: {e}")),
                     }
                 }
@@ -892,9 +925,7 @@ pub fn dispatch_tool(name: &str, args: &Value, default_ws: &Path, rules_dir: &Pa
                             .map(ToString::to_string),
                     };
                     match slice_context(&ws, &req) {
-                        Ok(resp) => {
-                            text_result(&serde_json::to_string(&resp).unwrap_or_default())
-                        }
+                        Ok(resp) => text_result(&serde_json::to_string(&resp).unwrap_or_default()),
                         Err(e) => text_result(&format!("error: {e}")),
                     }
                 }
@@ -986,8 +1017,7 @@ pub fn dispatch_tool(name: &str, args: &Value, default_ws: &Path, rules_dir: &Pa
                             &ws,
                             args.get("project").and_then(Value::as_str),
                         );
-                        let session_dir =
-                            resolve_session_dir(vault_opt, &project, &ws, session_id);
+                        let session_dir = resolve_session_dir(vault_opt, &project, &ws, session_id);
                         let result = WorkerResult {
                             task_id: task_id.to_string(),
                             role: args
@@ -1059,8 +1089,7 @@ pub fn dispatch_tool(name: &str, args: &Value, default_ws: &Path, rules_dir: &Pa
                             Err(e) => text_result(&format!("error: {e}")),
                         }
                     } else {
-                        let since_seq =
-                            args.get("since_seq").and_then(Value::as_u64).unwrap_or(0);
+                        let since_seq = args.get("since_seq").and_then(Value::as_u64).unwrap_or(0);
                         match mem_sync(&ws, since_seq, ns, max_bytes) {
                             Ok((latest_seq, entries)) => text_result(
                                 &json!({
@@ -1091,8 +1120,7 @@ pub fn dispatch_tool(name: &str, args: &Value, default_ws: &Path, rules_dir: &Pa
                             &ws,
                             args.get("project").and_then(Value::as_str),
                         );
-                        let session_dir =
-                            resolve_session_dir(vault_opt, &project, &ws, session_id);
+                        let session_dir = resolve_session_dir(vault_opt, &project, &ws, session_id);
                         match read_orchestrator(&session_dir) {
                             Ok((fm, body)) => text_result(
                                 &json!({
@@ -1331,13 +1359,23 @@ pub fn dispatch_tool(name: &str, args: &Value, default_ws: &Path, rules_dir: &Pa
                         Ok(p) => p,
                         Err(msg) => return text_result(&msg),
                     };
-                    let role = args.get("role").and_then(Value::as_str).unwrap_or("default");
+                    let role = args
+                        .get("role")
+                        .and_then(Value::as_str)
+                        .unwrap_or("default");
                     let budget = args.get("budget").and_then(Value::as_u64).unwrap_or(350) as usize;
                     let vdir = resolve_vault_dir(None);
-                    let project = resolve_project(&vdir, &ws, args.get("project").and_then(Value::as_str));
+                    let project =
+                        resolve_project(&vdir, &ws, args.get("project").and_then(Value::as_str));
                     let graphify = resolve_project_graphify(&vdir, &project);
                     match BrainStore::open_readonly(&ws).and_then(|s| {
-                        brief_for_role_with_graphify(s.conn(), &project, role, budget, graphify.as_ref())
+                        brief_for_role_with_graphify(
+                            s.conn(),
+                            &project,
+                            role,
+                            budget,
+                            graphify.as_ref(),
+                        )
                     }) {
                         Ok(out) => text_result(&out),
                         Err(e) => text_result(&format!("error: {e}")),
@@ -1348,16 +1386,31 @@ pub fn dispatch_tool(name: &str, args: &Value, default_ws: &Path, rules_dir: &Pa
                         Ok(p) => p,
                         Err(msg) => return text_result(&msg),
                     };
-                    let role = args.get("role").and_then(Value::as_str).unwrap_or("default");
-                    let summary = args.get("summary").and_then(Value::as_str).unwrap_or("Checkpoint via MCP");
+                    let role = args
+                        .get("role")
+                        .and_then(Value::as_str)
+                        .unwrap_or("default");
+                    let summary = args
+                        .get("summary")
+                        .and_then(Value::as_str)
+                        .unwrap_or("Checkpoint via MCP");
                     let next_step = args.get("next_step").and_then(Value::as_str);
                     let vdir = resolve_vault_dir(None);
-                    let project = resolve_project(&vdir, &ws, args.get("project").and_then(Value::as_str));
+                    let project =
+                        resolve_project(&vdir, &ws, args.get("project").and_then(Value::as_str));
                     match BrainStore::open(&ws).and_then(|mut s| {
-                        append_checkpoint_atomic(s.conn_mut(), &vdir, &project, role, summary, next_step)
+                        append_checkpoint_atomic(
+                            s.conn_mut(),
+                            &vdir,
+                            &project,
+                            role,
+                            summary,
+                            next_step,
+                        )
                     }) {
                         Ok(path) => text_result(
-                            &json!({ "ok": true, "handoff_path": path.to_string_lossy() }).to_string(),
+                            &json!({ "ok": true, "handoff_path": path.to_string_lossy() })
+                                .to_string(),
                         ),
                         Err(e) => text_result(&format!("error: {e}")),
                     }
@@ -1379,7 +1432,8 @@ pub fn dispatch_tool(name: &str, args: &Value, default_ws: &Path, rules_dir: &Pa
             match action {
                 "fold" => {
                     let passed = args.get("passed").and_then(Value::as_bool).unwrap_or(false);
-                    let max_lines = args.get("max_lines").and_then(Value::as_u64).unwrap_or(40) as usize;
+                    let max_lines =
+                        args.get("max_lines").and_then(Value::as_u64).unwrap_or(40) as usize;
                     let folded = if passed {
                         LogEntropyFolder::fold_build_log(0, text, true)
                     } else {
@@ -1390,7 +1444,10 @@ pub fn dispatch_tool(name: &str, args: &Value, default_ws: &Path, rules_dir: &Pa
                         let head = max_lines / 2;
                         let tail = max_lines - head;
                         let mut out = lines[..head].join("\n");
-                        out.push_str(&format!("\n[... omitted {} lines ...]\n", lines.len() - max_lines));
+                        out.push_str(&format!(
+                            "\n[... omitted {} lines ...]\n",
+                            lines.len() - max_lines
+                        ));
                         out.push_str(&lines[lines.len() - tail..].join("\n"));
                         text_result(&out)
                     } else {
@@ -1424,7 +1481,10 @@ pub fn dispatch_tool(name: &str, args: &Value, default_ws: &Path, rules_dir: &Pa
             }
         }
         "pctx_policy" => {
-            let action = args.get("action").and_then(Value::as_str).unwrap_or("status");
+            let action = args
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or("status");
             let policy = Policy::load_for_workspace(&ws);
             match action {
                 "status" => text_result(&serde_json::to_string_pretty(&policy).unwrap_or_default()),
@@ -1606,7 +1666,11 @@ mod tests {
         let v4 = tool_schemas(McpProfile::V4);
         let full = tool_schemas(McpProfile::Full);
         let arr = v4.as_array().expect("v4 tool_schemas should be array");
-        assert_eq!(arr.len(), 8, "V4 profile must expose exactly 8 polymorphic tools");
+        assert_eq!(
+            arr.len(),
+            8,
+            "V4 profile must expose exactly 8 polymorphic tools"
+        );
 
         let expected: std::collections::HashSet<&str> = [
             "pctx_code",
@@ -1631,7 +1695,9 @@ mod tests {
         let v4_bytes = serde_json::to_string(&v4).unwrap().len();
         let full_bytes = serde_json::to_string(&full).unwrap().len();
         let saved_pct = (1.0 - (v4_bytes as f64 / full_bytes as f64)) * 100.0;
-        println!("MCP schema bytes: V4={v4_bytes} B vs Full={full_bytes} B ({saved_pct:.1}% smaller)");
+        println!(
+            "MCP schema bytes: V4={v4_bytes} B vs Full={full_bytes} B ({saved_pct:.1}% smaller)"
+        );
         assert!(
             v4_bytes * 2 <= full_bytes,
             "expected V4 schema ({v4_bytes} B) to be >=50% smaller than Full ({full_bytes} B)"
@@ -1647,7 +1713,11 @@ mod tests {
         let ws = std::env::temp_dir().join(format!("pctx_v4_mcp_{nanos}"));
         let rules = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../rules");
         fs::create_dir_all(ws.join("src")).unwrap();
-        fs::write(ws.join("src/lib.rs"), "pub fn hello() -> i32 {\n    42\n}\n").unwrap();
+        fs::write(
+            ws.join("src/lib.rs"),
+            "pub fn hello() -> i32 {\n    42\n}\n",
+        )
+        .unwrap();
 
         let pol = dispatch_tool(
             "pctx_policy",
@@ -1665,7 +1735,10 @@ mod tests {
             &ws,
             &rules,
         );
-        assert!(pol_ex["content"][0]["text"].as_str().unwrap().contains("preset"));
+        assert!(pol_ex["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("preset"));
 
         let diff = dispatch_tool(
             "pctx_log",

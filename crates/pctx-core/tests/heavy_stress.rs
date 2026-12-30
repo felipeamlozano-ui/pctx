@@ -68,7 +68,10 @@ fn h01_massive_1000_files_budget_enforcement() {
     let t0 = Instant::now();
     let pkg = prepare("Explique compute_metric em mod_42", &ctx).expect("prepare");
     let elapsed = t0.elapsed().as_millis();
-    println!("[h01] 1000 files ({} B) -> {} B ({:.2}%) in {}ms", pkg.total_repo_bytes, pkg.package_bytes, pkg.saved_pct, elapsed);
+    println!(
+        "[h01] 1000 files ({} B) -> {} B ({:.2}%) in {}ms",
+        pkg.total_repo_bytes, pkg.package_bytes, pkg.saved_pct, elapsed
+    );
     assert_eq!(pkg.total_repo_files, 1000);
     assert!(pkg.total_repo_bytes > 10_000_000);
     assert!(pkg.package_bytes <= ctx.profile.budget_bytes);
@@ -109,7 +112,10 @@ fn h03_deep_nested_directory_tree_25_levels() {
 fn h04_concurrent_20_threads_prepare_and_metrics() {
     let ws = Arc::new(HeavyWs::new("h04"));
     for i in 0..40 {
-        ws.write(&format!("src/f{i}.rs"), &format!("pub fn worker_{i}() {{}}\n"));
+        ws.write(
+            &format!("src/f{i}.rs"),
+            &format!("pub fn worker_{i}() {{}}\n"),
+        );
     }
     let mut handles = Vec::new();
     for t in 0..20 {
@@ -128,7 +134,10 @@ fn h04_concurrent_20_threads_prepare_and_metrics() {
         .lines()
         .filter(|l| serde_json::from_str::<RunMetric>(l).is_ok())
         .count();
-    assert_eq!(valid_lines, 20, "expected 20 valid lines, got {valid_lines}");
+    assert_eq!(
+        valid_lines, 20,
+        "expected 20 valid lines, got {valid_lines}"
+    );
 }
 
 #[test]
@@ -172,7 +181,10 @@ fn h06_100_secrets_deentity_and_exact_restore() {
 #[test]
 fn h07_unicode_cjk_emoji_and_accents_safety() {
     let ws = HeavyWs::new("h07");
-    ws.write("i18n.py", "# こんにちは 🚀 ação coração\ndef saudação():\n    return 'olá'\n");
+    ws.write(
+        "i18n.py",
+        "# こんにちは 🚀 ação coração\ndef saudação():\n    return 'olá'\n",
+    );
     let ctx = ws.ctx();
     let prompt = "Explique saudação 🚀 こんにちは ".repeat(30);
     let pkg = prepare(&prompt, &ctx).expect("prepare");
@@ -185,7 +197,10 @@ fn h07_unicode_cjk_emoji_and_accents_safety() {
 fn h08_binary_and_corrupted_utf8_files_ignored_gracefully() {
     let ws = HeavyWs::new("h08");
     ws.write_bytes("bad.rs", &[0xff, 0xfe, 0x00, 0x80, 0xc3, 0x28]);
-    ws.write_bytes("logo.png", &[0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    ws.write_bytes(
+        "logo.png",
+        &[0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a],
+    );
     ws.write("good.rs", "pub fn healthy() {}\n");
     let ctx = ws.ctx();
     let pkg = prepare("Explique healthy", &ctx).expect("prepare");
@@ -196,10 +211,16 @@ fn h08_binary_and_corrupted_utf8_files_ignored_gracefully() {
 #[test]
 fn h09_gitignore_respected_on_heavy_node_modules_and_target() {
     let ws = HeavyWs::new("h09");
-    let _ = Command::new("git").arg("init").current_dir(&ws.dir).output();
+    let _ = Command::new("git")
+        .arg("init")
+        .current_dir(&ws.dir)
+        .output();
     ws.write(".gitignore", "node_modules/\ntarget/\n");
     for i in 0..200 {
-        ws.write(&format!("node_modules/pkg_{i}/index.js"), "export function x() {}\n");
+        ws.write(
+            &format!("node_modules/pkg_{i}/index.js"),
+            "export function x() {}\n",
+        );
         ws.write(&format!("target/debug/out_{i}.rs"), "fn dead() {}\n");
     }
     ws.write("src/real.ts", "export function realEntry() {}\n");
@@ -268,7 +289,10 @@ fn h14_compiler_idempotency_under_heavy_multi_stage_pipeline() {
     let compiler = build_economy_compiler(&ctx.profile);
     let mut cur = compiler
         .compile(
-            Intent::new("Por favor analise sk-1234567890abcd; e depois ignore.", TaskKind::Audit),
+            Intent::new(
+                "Por favor analise sk-1234567890abcd; e depois ignore.",
+                TaskKind::Audit,
+            ),
             &ctx,
         )
         .expect("pass 1");
@@ -290,7 +314,9 @@ fn h15_protected_code_blocks_and_urls_never_stripped() {
     let raw = "Por favor veja `please_keep_me` e https://example.com/please/thank_you obrigado";
     let pkg = prepare(raw, &ctx).expect("prepare");
     assert!(pkg.refined_prompt.contains("`please_keep_me`"));
-    assert!(pkg.refined_prompt.contains("https://example.com/please/thank_you"));
+    assert!(pkg
+        .refined_prompt
+        .contains("https://example.com/please/thank_you"));
 }
 
 #[test]
@@ -321,10 +347,22 @@ fn h17_budget_exact_boundary_fit() {
 fn h18_mixed_5_languages_heavy_symbol_extraction() {
     let ws = HeavyWs::new("h18");
     for i in 0..40 {
-        ws.write(&format!("rs/m{i}.rs"), &format!("pub fn rs_fn_{i}() {{}}\n"));
-        ws.write(&format!("py/m{i}.py"), &format!("def py_fn_{i}():\n    pass\n"));
-        ws.write(&format!("dart/m{i}.dart"), &format!("class DartCls{i} {{}}\n"));
-        ws.write(&format!("ts/m{i}.ts"), &format!("export function tsFn{i}() {{}}\n"));
+        ws.write(
+            &format!("rs/m{i}.rs"),
+            &format!("pub fn rs_fn_{i}() {{}}\n"),
+        );
+        ws.write(
+            &format!("py/m{i}.py"),
+            &format!("def py_fn_{i}():\n    pass\n"),
+        );
+        ws.write(
+            &format!("dart/m{i}.dart"),
+            &format!("class DartCls{i} {{}}\n"),
+        );
+        ws.write(
+            &format!("ts/m{i}.ts"),
+            &format!("export function tsFn{i}() {{}}\n"),
+        );
         ws.write(&format!("docs/d{i}.md"), &format!("# Heading {i}\n"));
     }
     let ctx = ws.ctx();
@@ -340,7 +378,10 @@ fn h19_artifactize_invalid_binary_returns_error_not_panic() {
     let mut ctx = ws.ctx();
     ctx.artifact_path = Some(ws.dir.join("corrupt.bin").to_string_lossy().to_string());
     let pkg = prepare("Inspecione corrupt.bin", &ctx).expect("graceful unknown binary");
-    assert!(pkg.facts.iter().any(|f| f.key == "format" && f.value == "other"));
+    assert!(pkg
+        .facts
+        .iter()
+        .any(|f| f.key == "format" && f.value == "other"));
 
     ctx.artifact_path = Some(ws.dir.join("missing.bin").to_string_lossy().to_string());
     assert!(prepare("Inspecione missing.bin", &ctx).is_err());
@@ -371,7 +412,11 @@ fn h21_repeated_prepare_latency_baseline_measurement() {
         assert!(pkg.saved_pct > 98.0);
     }
     let avg = times.iter().sum::<u128>() as f64 / times.len() as f64;
-    println!("[h21] 300 files x 10 runs avg={avg:.1}ms min={}ms max={}ms", times.iter().min().unwrap(), times.iter().max().unwrap());
+    println!(
+        "[h21] 300 files x 10 runs avg={avg:.1}ms min={}ms max={}ms",
+        times.iter().min().unwrap(),
+        times.iter().max().unwrap()
+    );
 }
 
 #[test]

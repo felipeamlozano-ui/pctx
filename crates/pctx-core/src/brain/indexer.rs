@@ -216,8 +216,11 @@ pub fn index_workspace(conn: &mut Connection, workspace: &Path) -> Result<IndexS
         .map_err(|e| PctxError::Config(format!("begin tx: {e}")))?;
 
     for rem in &removed_paths {
-        tx.execute("DELETE FROM symbols_meta WHERE file_path = ?1", params![rem])
-            .map_err(|e| PctxError::Config(format!("delete symbols: {e}")))?;
+        tx.execute(
+            "DELETE FROM symbols_meta WHERE file_path = ?1",
+            params![rem],
+        )
+        .map_err(|e| PctxError::Config(format!("delete symbols: {e}")))?;
         tx.execute("DELETE FROM indexed_files WHERE path = ?1", params![rem])
             .map_err(|e| PctxError::Config(format!("delete indexed_files: {e}")))?;
     }
@@ -291,8 +294,11 @@ pub fn index_single_file(conn: &mut Connection, workspace: &Path, file: &Path) -
         let tx = conn
             .transaction()
             .map_err(|e| PctxError::Config(format!("begin tx: {e}")))?;
-        tx.execute("DELETE FROM symbols_meta WHERE file_path = ?1", params![rel])
-            .map_err(|e| PctxError::Config(format!("delete symbols: {e}")))?;
+        tx.execute(
+            "DELETE FROM symbols_meta WHERE file_path = ?1",
+            params![rel],
+        )
+        .map_err(|e| PctxError::Config(format!("delete symbols: {e}")))?;
         tx.execute("DELETE FROM indexed_files WHERE path = ?1", params![rel])
             .map_err(|e| PctxError::Config(format!("delete indexed_files: {e}")))?;
         tx.commit()
@@ -314,8 +320,11 @@ pub fn index_single_file(conn: &mut Connection, workspace: &Path, file: &Path) -
         .transaction()
         .map_err(|e| PctxError::Config(format!("begin tx: {e}")))?;
 
-    tx.execute("DELETE FROM symbols_meta WHERE file_path = ?1", params![rel])
-        .map_err(|e| PctxError::Config(format!("delete old symbols: {e}")))?;
+    tx.execute(
+        "DELETE FROM symbols_meta WHERE file_path = ?1",
+        params![rel],
+    )
+    .map_err(|e| PctxError::Config(format!("delete old symbols: {e}")))?;
 
     {
         let mut ins_sym = tx
@@ -518,7 +527,13 @@ fn extract_doc_summary(node: Node<'_>, src: &[u8]) -> String {
 fn simplify_kind(kind: &str) -> &'static str {
     match kind {
         k if k.contains("function") => "fn",
-        k if k.contains("method") || k.contains("getter") || k.contains("setter") || k.contains("constructor") => "method",
+        k if k.contains("method")
+            || k.contains("getter")
+            || k.contains("setter")
+            || k.contains("constructor") =>
+        {
+            "method"
+        }
         k if k.contains("class") => "class",
         k if k.contains("struct") => "struct",
         k if k.contains("enum") => "enum",

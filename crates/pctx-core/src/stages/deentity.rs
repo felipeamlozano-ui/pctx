@@ -87,7 +87,10 @@ impl Stage for DeentityStage {
         let mut changed = false;
 
         for re in Self::compiled_patterns(ctx) {
-            let matches: Vec<String> = re.find_iter(&text).map(|m| m.as_str().to_string()).collect();
+            let matches: Vec<String> = re
+                .find_iter(&text)
+                .map(|m| m.as_str().to_string())
+                .collect();
             for val in matches {
                 let existing = intent
                     .placeholders
