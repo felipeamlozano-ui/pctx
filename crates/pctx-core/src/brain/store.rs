@@ -316,12 +316,163 @@ impl BrainStore {
 
         if mem_limit > 0 {
             res.memories = self.query_memories_fts(&fts_q, mem_limit, include_stale)?;
+            if !res.memories.is_empty() {
+                self.rerank_memories_hybrid(query, &mut res.memories);
+            }
         }
         if sym_limit > 0 {
             res.symbols = self.query_symbols_fts(&fts_q, sym_limit)?;
+            if !res.symbols.is_empty() {
+                self.rerank_symbols_hybrid(query, &mut res.symbols);
+            }
         }
 
         Ok(res)
+    }
+
+    /// Compute and cache an `i8`-quantized embedding in `semantic_embeddings` (schema v5).
+    fn get_or_cache_embedding(
+        &self,
+        entity_type: &str,
+        entity_id: &str,
+        text: &str,
+    ) -> Option<Vec<f32>> {
+        let rt = pctx_sidecar::global_runtime();
+        let model_id = if rt.status().model2vec_installed {
+            "model2vec"
+        } else {
+            "rust-hash-baseline"
+        };
+        let content_hash = blake3::hash(text.as_bytes()).to_hex().to_string();
+
+        let cached: Option<(Vec<u8>, String)> = self
+            .conn
+            .query_row(
+                "SELECT vector_blob, content_hash FROM semantic_embeddings
+                 WHERE entity_type = ?1 AND entity_id = ?2 AND model_id = ?3",
+                params![entity_type, entity_id, model_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .ok();
+
+        if let Some((blob, hash)) = cached {
+            if hash == content_hash {
+                let decoded = pctx_sidecar::hybrid::decode_i8(&blob);
+                if !decoded.is_empty() {
+                    return Some(decoded);
+                }
+            }
+        }
+
+        let (vec, _backend) = rt.embed(text).ok()?;
+        let blob = pctx_sidecar::hybrid::encode_i8(&vec);
+        let _ = self.conn.execute(
+            "INSERT INTO semantic_embeddings (entity_type, entity_id, model_id, vector_blob, content_hash)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(entity_type, entity_id, model_id)
+             DO UPDATE SET vector_blob = excluded.vector_blob, content_hash = excluded.content_hash",
+            params![entity_type, entity_id, model_id, blob, content_hash],
+        );
+        Some(vec)
+    }
+
+    fn rerank_memories_hybrid(&self, query: &str, hits: &mut [MemoryHit]) {
+        use pctx_sidecar::hybrid::{
+            cosine_similarity, reciprocal_rank_fusion, RankedHit, DEFAULT_RRF_K,
+        };
+        let Ok((q_vec, _)) = pctx_sidecar::global_runtime().embed(query) else {
+            return;
+        };
+
+        let bm25_hits: Vec<RankedHit> = hits
+            .iter()
+            .enumerate()
+            .map(|(i, h)| RankedHit::new(h.id.to_string(), i + 1, h.score))
+            .collect();
+
+        let mut vec_scored: Vec<(usize, String, f64)> = hits
+            .iter()
+            .enumerate()
+            .filter_map(|(i, h)| {
+                let doc_text = format!("{} {}", h.title, h.summary);
+                let d_vec = self.get_or_cache_embedding("memory", &h.id.to_string(), &doc_text)?;
+                let sim = cosine_similarity(&q_vec, &d_vec) as f64;
+                Some((i, h.id.to_string(), sim))
+            })
+            .collect();
+        vec_scored.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal));
+        let vec_hits: Vec<RankedHit> = vec_scored
+            .iter()
+            .enumerate()
+            .map(|(r, (_, id, sim))| RankedHit::new(id.clone(), r + 1, *sim))
+            .collect();
+
+        let fused = reciprocal_rank_fusion(&bm25_hits, &vec_hits, DEFAULT_RRF_K);
+        let score_map: std::collections::HashMap<String, f64> =
+            fused.into_iter().map(|f| (f.id, f.rrf_score)).collect();
+        for h in hits.iter_mut() {
+            if let Some(&s) = score_map.get(&h.id.to_string()) {
+                h.score = s;
+            }
+        }
+        hits.sort_by(|a, b| {
+            b.score
+                .partial_cmp(&a.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+    }
+
+    fn rerank_symbols_hybrid(&self, query: &str, hits: &mut [SymbolHit]) {
+        use pctx_sidecar::hybrid::{
+            cosine_similarity, reciprocal_rank_fusion, RankedHit, DEFAULT_RRF_K,
+        };
+        let Ok((q_vec, _)) = pctx_sidecar::global_runtime().embed(query) else {
+            return;
+        };
+
+        let bm25_hits: Vec<RankedHit> = hits
+            .iter()
+            .enumerate()
+            .map(|(i, h)| {
+                RankedHit::new(
+                    format!("{}:{}:{}", h.file_path, h.start_line, h.symbol_name),
+                    i + 1,
+                    h.score,
+                )
+            })
+            .collect();
+
+        let mut vec_scored: Vec<(String, f64)> = hits
+            .iter()
+            .filter_map(|h| {
+                let entity_id = format!("{}:{}:{}", h.file_path, h.start_line, h.symbol_name);
+                let doc_text = format!("{} {} {}", h.symbol_name, h.signature, h.file_path);
+                let d_vec = self.get_or_cache_embedding("symbol", &entity_id, &doc_text)?;
+                let sim = cosine_similarity(&q_vec, &d_vec) as f64;
+                Some((entity_id, sim))
+            })
+            .collect();
+        vec_scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        let vec_hits: Vec<RankedHit> = vec_scored
+            .iter()
+            .enumerate()
+            .map(|(r, (id, sim))| RankedHit::new(id.clone(), r + 1, *sim))
+            .collect();
+
+        let fused = reciprocal_rank_fusion(&bm25_hits, &vec_hits, DEFAULT_RRF_K);
+        let score_map: std::collections::HashMap<String, f64> =
+            fused.into_iter().map(|f| (f.id, f.rrf_score)).collect();
+        for h in hits.iter_mut() {
+            let entity_id = format!("{}:{}:{}", h.file_path, h.start_line, h.symbol_name);
+            if let Some(&s) = score_map.get(&entity_id) {
+                h.score = s;
+            }
+        }
+        hits.sort_by(|a, b| {
+            b.score
+                .partial_cmp(&a.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
     }
 
     fn query_memories_fts(

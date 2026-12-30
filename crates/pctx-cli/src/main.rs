@@ -178,6 +178,12 @@ enum SidecarCommand {
         #[arg(long)]
         model: Option<String>,
     },
+    Bench {
+        #[arg(long, default_value_t = 20)]
+        iterations: usize,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -685,9 +691,46 @@ fn main() {
                             }
                         }
                     }
+                    let rt_status = pctx_sidecar::global_runtime().status();
                     println!(
-                        "note       : model download/cache/SHA-256 is active; native onnx/slm inference (ort / llama-cpp-2) arrives in v4.1"
+                        "runtime    : {} (backend={}, avg_latency={:.3}ms, est_ram={:.1}MB, idle_ttl={}s)",
+                        rt_status.state,
+                        rt_status.backend,
+                        rt_status.avg_latency_ms,
+                        rt_status.estimated_ram_mb,
+                        rt_status.idle_ttl_secs
                     );
+                }
+                SidecarCommand::Bench { iterations, json } => {
+                    match pctx_sidecar::global_runtime().bench(iterations) {
+                        Ok(res) => {
+                            if json {
+                                println!("{}", serde_json::to_string_pretty(&res).expect("json"));
+                            } else {
+                                println!("backend      : {}", res.backend);
+                                println!("model        : {}", res.model);
+                                println!("dimensions   : {}", res.dimensions);
+                                println!("iterations   : {}", res.iterations);
+                                println!("load_ms      : {:.2} ms", res.load_ms);
+                                println!("avg_embed_ms : {:.3} ms", res.avg_embed_ms);
+                                println!("p95_embed_ms : {:.3} ms", res.p95_embed_ms);
+                                println!("est_ram_mb   : {:.2} MB", res.estimated_ram_mb);
+                                println!(
+                                    "cosine_check : similar={:.4} vs unrelated={:.4}",
+                                    res.sample_cosine_similar_vs_unrelated.0,
+                                    res.sample_cosine_similar_vs_unrelated.1
+                                );
+                                println!(
+                                    "slm          : {} (available={})",
+                                    res.slm_backend, res.slm_available
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            eprintln!("pctx sidecar bench error: {e}");
+                            std::process::exit(1);
+                        }
+                    }
                 }
                 SidecarCommand::Pull { model } => {
                     if let Some(id) = model {

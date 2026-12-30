@@ -1190,11 +1190,12 @@ async fn post_run_browser_recipe(
 
 async fn get_sidecar_probe() -> Json<serde_json::Value> {
     let rec = pctx_sidecar::probe::probe_system();
+    let rt_status = pctx_sidecar::global_runtime().status();
     Json(serde_json::json!({
         "ok": true,
         "probe": rec,
-        "inference_runtime": "planned_v4.1",
-        "note": "Model cache & SHA-256 verification are active; native onnx/slm inference (ort / llama-cpp-2) arrives in v4.1.",
+        "runtime": rt_status,
+        "inference_runtime": rt_status.backend,
     }))
 }
 
@@ -1202,13 +1203,14 @@ async fn get_sidecar_models() -> Json<serde_json::Value> {
     let rec = pctx_sidecar::probe::probe_system();
     let dir = pctx_sidecar::models::models_dir();
     let models = pctx_sidecar::models::list_model_status(&rec);
+    let rt_status = pctx_sidecar::global_runtime().status();
     Json(serde_json::json!({
         "ok": true,
         "profile": rec.profile,
         "models_dir": dir.display().to_string(),
         "models": models,
-        "inference_runtime": "planned_v4.1",
-        "note": "Model download/cache/SHA-256 is active; native onnx/slm inference (ort / llama-cpp-2) arrives in v4.1.",
+        "runtime": rt_status,
+        "inference_runtime": rt_status.backend,
     }))
 }
 
@@ -1221,13 +1223,20 @@ struct UnloadSidecarRequest {
 }
 
 async fn post_sidecar_unload(Json(req): Json<UnloadSidecarRequest>) -> Json<serde_json::Value> {
+    let rt = pctx_sidecar::global_runtime();
+    let unloaded = if req.all_idle {
+        rt.maybe_unload_idle() || rt.unload_all()
+    } else {
+        rt.unload_all()
+    };
+    let rt_status = rt.status();
     Json(serde_json::json!({
         "ok": true,
-        "unloaded": true,
+        "unloaded": unloaded,
         "model_id": req.model_id,
         "all_idle": req.all_idle,
-        "inference_runtime": "planned_v4.1",
-        "note": "Native onnx/slm inference runtime (ort / llama-cpp-2) arrives in v4.1; nothing is resident in RAM.",
+        "runtime": rt_status,
+        "inference_runtime": rt_status.backend,
     }))
 }
 

@@ -617,7 +617,8 @@ async fn e2e_daemon_token_handshake_and_policy_persistence() {
     )
     .await;
     assert_eq!(http_status(&probe), 200, "probe:\n{probe}");
-    assert!(probe.contains("\"inference_runtime\":\"planned_v4.1\""));
+    assert!(probe.contains("\"runtime\":"), "probe:\n{probe}");
+    assert!(!probe.contains("planned_v4.1"), "probe:\n{probe}");
 
     let models = send_http(
         port,
@@ -628,7 +629,8 @@ async fn e2e_daemon_token_handshake_and_policy_persistence() {
     .await;
     assert_eq!(http_status(&models), 200, "models:\n{models}");
     assert!(models.contains("\"models\":["));
-    assert!(models.contains("\"inference_runtime\":\"planned_v4.1\""));
+    assert!(models.contains("\"runtime\":"), "models:\n{models}");
+    assert!(!models.contains("planned_v4.1"), "models:\n{models}");
 
     let unload_body = r#"{"all_idle":true}"#;
     let unload_no_tok = format!(
@@ -642,7 +644,14 @@ async fn e2e_daemon_token_handshake_and_policy_persistence() {
     );
     let unload_resp = send_http(port, &unload_ok).await;
     assert_eq!(http_status(&unload_resp), 200, "unload:\n{unload_resp}");
-    assert!(unload_resp.contains("\"unloaded\":true"));
+    assert!(
+        unload_resp.contains("\"unloaded\":"),
+        "unload:\n{unload_resp}"
+    );
+    assert!(
+        unload_resp.contains("\"runtime\":"),
+        "unload:\n{unload_resp}"
+    );
 
     // 9. GET /ws/telemetry WebSocket handshake (101 Switching Protocols + initial JSON frame)
     let mut ws_stream = TcpStream::connect(("127.0.0.1", port))
