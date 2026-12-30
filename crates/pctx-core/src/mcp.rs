@@ -1,8 +1,9 @@
 use std::fs;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use rusqlite::params;
 use serde_json::{json, Value};
 
 use crate::brain::hook::is_valid_project_root;
@@ -16,14 +17,19 @@ use crate::core::graph::{
     query_workspace_impact, query_workspace_tests_for,
 };
 use crate::core::math::TurnTelemetry;
-use crate::core::memory::{mem_put, mem_search, mem_sync};
+use crate::core::memory::{mem_current_epoch, mem_put, mem_search, mem_sync};
 use crate::core::packer::log_fold::LogEntropyFolder;
 use crate::policy::Policy;
 use crate::stages::restore::RestoreStage;
+use crate::swarm::slicer::{slice_context, SliceRequest, WorkerRole};
 use crate::types::{Ctx, Intent, Result, RunMetric, TaskKind};
 use crate::vault::ops::{
     append_checkpoint_atomic, board_for_role, brief_for_role_with_graphify, recall_vault,
     skill_get, skill_match_for_project, update_task_atomic,
+};
+use crate::vault::sessions::{
+    init_session, publish_worker_result, read_orchestrator, resolve_session_dir, DagTask,
+    SessionFact, TaskStatus, WorkerResult,
 };
 use crate::vault::{resolve_project, resolve_project_graphify, resolve_vault_dir};
 
@@ -774,25 +780,532 @@ pub fn dispatch_tool(name: &str, args: &Value, default_ws: &Path, rules_dir: &Pa
         "pctx_swarm" => {
             let action = args.get("action").and_then(Value::as_str).unwrap_or("");
             match action {
-                "publish" => dispatch_tool("pctx_mem_put", args, default_ws, rules_dir),
-                "sync" => dispatch_tool("pctx_mem_sync", args, default_ws, rules_dir),
-                "plan" | "slice" | "merge" | "status" => text_result(
-                    &json!({
-                        "ok": true,
-                        "action": action,
-                        "workspace": ws.display().to_string(),
-                        "status": "ready",
-                        "note": "Use pctx_swarm publish/sync for redb blackboard coordination; daemon swarm runner binds plan/slice/merge/status."
-                    })
-                    .to_string(),
-                ),
+                "plan" => {
+                    let Some(session_id) = args
+                        .get("session_id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    else {
+                        return text_result("error: pctx_swarm plan requires 'session_id'");
+                    };
+                    let Some(raw_tasks) = args.get("tasks").and_then(Value::as_array) else {
+                        return text_result("error: pctx_swarm plan requires 'tasks' array");
+                    };
+                    let mut tasks = Vec::with_capacity(raw_tasks.len());
+                    for item in raw_tasks {
+                        if let Ok(t) = serde_json::from_value::<DagTask>(item.clone()) {
+                            tasks.push(t);
+                            continue;
+                        }
+                        let Some(id) = item
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        else {
+                            return text_result("error: each task in 'tasks' requires an 'id'");
+                        };
+                        let role = item
+                            .get("role")
+                            .and_then(Value::as_str)
+                            .unwrap_or("generic")
+                            .to_string();
+                        let depends_on = json_str_vec(item.get("depends_on"));
+                        let status = item
+                            .get("status")
+                            .and_then(|v| serde_json::from_value::<TaskStatus>(v.clone()).ok())
+                            .unwrap_or_else(|| {
+                                if depends_on.is_empty() {
+                                    TaskStatus::Ready
+                                } else {
+                                    TaskStatus::Pending
+                                }
+                            });
+                        let owner = item
+                            .get("owner")
+                            .and_then(Value::as_str)
+                            .map(ToString::to_string);
+                        tasks.push(DagTask {
+                            id: id.to_string(),
+                            role,
+                            depends_on,
+                            status,
+                            owner,
+                        });
+                    }
+                    let vdir = resolve_vault_dir(None);
+                    let vault_opt = vdir.exists().then_some(vdir.as_path());
+                    let project =
+                        resolve_project(&vdir, &ws, args.get("project").and_then(Value::as_str));
+                    let tasks_count = tasks.len();
+                    match init_session(vault_opt, &project, &ws, session_id, tasks) {
+                        Ok(layout) => text_result(
+                            &json!({
+                                "ok": true,
+                                "action": "plan",
+                                "workspace": ws.display().to_string(),
+                                "session_id": session_id,
+                                "project": project,
+                                "session_dir": layout.session_dir.display().to_string(),
+                                "orchestrator_path": layout.orchestrator_path.display().to_string(),
+                                "shared_facts_path": layout.shared_facts_path.display().to_string(),
+                                "tasks_count": tasks_count
+                            })
+                            .to_string(),
+                        ),
+                        Err(e) => text_result(&format!("error: {e}")),
+                    }
+                }
+                "slice" => {
+                    let policy_budget = Policy::load_for_workspace(&ws)
+                        .budgets
+                        .context_slice_max_tokens;
+                    let budget_tokens = args
+                        .get("budget_tokens")
+                        .and_then(Value::as_u64)
+                        .map(|v| v as usize)
+                        .filter(|&v| v > 0)
+                        .unwrap_or(policy_budget);
+                    let req = SliceRequest {
+                        worker_id: args
+                            .get("worker_id")
+                            .and_then(Value::as_str)
+                            .unwrap_or("worker")
+                            .to_string(),
+                        role: args
+                            .get("role")
+                            .and_then(Value::as_str)
+                            .map(WorkerRole::from_str_lossy)
+                            .unwrap_or_default(),
+                        seeds: json_str_vec(args.get("seeds")),
+                        shared_prefix_paths: json_str_vec(args.get("shared_prefix_paths")),
+                        depth: args.get("depth").and_then(Value::as_u64).unwrap_or(1) as usize,
+                        budget_tokens,
+                        worker_last_seq: args
+                            .get("worker_last_seq")
+                            .or_else(|| args.get("since_seq"))
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0),
+                        fact_namespace: args
+                            .get("fact_namespace")
+                            .or_else(|| args.get("namespace"))
+                            .and_then(Value::as_str)
+                            .map(ToString::to_string),
+                    };
+                    match slice_context(&ws, &req) {
+                        Ok(resp) => {
+                            text_result(&serde_json::to_string(&resp).unwrap_or_default())
+                        }
+                        Err(e) => text_result(&format!("error: {e}")),
+                    }
+                }
+                "publish" => {
+                    let default_agent = args
+                        .get("agent_id")
+                        .or_else(|| args.get("owner"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("worker");
+                    let default_ns = args
+                        .get("namespace")
+                        .and_then(Value::as_str)
+                        .unwrap_or("shared");
+                    let default_ttl = args.get("ttl_turns").and_then(Value::as_u64);
+
+                    let mut published_facts: Vec<SessionFact> = Vec::new();
+                    let mut seqs: Vec<u64> = Vec::new();
+
+                    if let Some(arr) = args.get("facts").and_then(Value::as_array) {
+                        for item in arr {
+                            let ns = item
+                                .get("namespace")
+                                .and_then(Value::as_str)
+                                .unwrap_or(default_ns);
+                            let key = item.get("key").and_then(Value::as_str).unwrap_or("");
+                            let value = item.get("value").and_then(Value::as_str).unwrap_or("");
+                            let author = item
+                                .get("author")
+                                .or_else(|| item.get("agent_id"))
+                                .and_then(Value::as_str)
+                                .unwrap_or(default_agent);
+                            let ttl = item
+                                .get("ttl_turns")
+                                .and_then(Value::as_u64)
+                                .or(default_ttl);
+                            match mem_put(&ws, author, ns, key, value, ttl) {
+                                Ok(seq) => {
+                                    seqs.push(seq);
+                                    published_facts.push(SessionFact {
+                                        seq,
+                                        namespace: ns.to_string(),
+                                        key: key.to_string(),
+                                        value: value.to_string(),
+                                        author: author.to_string(),
+                                    });
+                                }
+                                Err(e) => return text_result(&format!("error: {e}")),
+                            }
+                        }
+                    }
+
+                    if let (Some(key), Some(value)) = (
+                        args.get("key")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty()),
+                        args.get("value").and_then(Value::as_str),
+                    ) {
+                        match mem_put(&ws, default_agent, default_ns, key, value, default_ttl) {
+                            Ok(seq) => {
+                                seqs.push(seq);
+                                published_facts.push(SessionFact {
+                                    seq,
+                                    namespace: default_ns.to_string(),
+                                    key: key.to_string(),
+                                    value: value.to_string(),
+                                    author: default_agent.to_string(),
+                                });
+                            }
+                            Err(e) => return text_result(&format!("error: {e}")),
+                        }
+                    }
+
+                    let session_id = args
+                        .get("session_id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let task_id = args
+                        .get("task_id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+
+                    if let (Some(session_id), Some(task_id)) = (session_id, task_id) {
+                        let vdir = resolve_vault_dir(None);
+                        let vault_opt = vdir.exists().then_some(vdir.as_path());
+                        let project = resolve_project(
+                            &vdir,
+                            &ws,
+                            args.get("project").and_then(Value::as_str),
+                        );
+                        let session_dir =
+                            resolve_session_dir(vault_opt, &project, &ws, session_id);
+                        let result = WorkerResult {
+                            task_id: task_id.to_string(),
+                            role: args
+                                .get("role")
+                                .and_then(Value::as_str)
+                                .unwrap_or("generic")
+                                .to_string(),
+                            owner: default_agent.to_string(),
+                            assigned_slice: args
+                                .get("assigned_slice")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string(),
+                            summary: args
+                                .get("summary")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string(),
+                            facts: published_facts.clone(),
+                        };
+                        match publish_worker_result(&session_dir, &result) {
+                            Ok(fm) => text_result(
+                                &json!({
+                                    "ok": true,
+                                    "action": "publish",
+                                    "session_id": session_id,
+                                    "task_id": task_id,
+                                    "seq": seqs.last().copied(),
+                                    "seqs": seqs,
+                                    "facts_count": published_facts.len(),
+                                    "tasks": fm.tasks
+                                })
+                                .to_string(),
+                            ),
+                            Err(e) => text_result(&format!("error: {e}")),
+                        }
+                    } else {
+                        text_result(
+                            &json!({
+                                "ok": true,
+                                "action": "publish",
+                                "seq": seqs.last().copied(),
+                                "seqs": seqs,
+                                "facts_count": published_facts.len()
+                            })
+                            .to_string(),
+                        )
+                    }
+                }
+                "sync" => {
+                    let ns = args.get("namespace").and_then(Value::as_str);
+                    let max_bytes = args
+                        .get("max_bytes")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(2048)
+                        .min(3200) as usize;
+                    let epoch = mem_current_epoch(&ws).unwrap_or(0);
+                    if let Some(q) = args.get("query").and_then(Value::as_str) {
+                        match mem_search(&ws, q, ns, 10, max_bytes) {
+                            Ok(entries) => text_result(
+                                &json!({
+                                    "ok": true,
+                                    "action": "sync",
+                                    "epoch": epoch,
+                                    "entries": entries
+                                })
+                                .to_string(),
+                            ),
+                            Err(e) => text_result(&format!("error: {e}")),
+                        }
+                    } else {
+                        let since_seq =
+                            args.get("since_seq").and_then(Value::as_u64).unwrap_or(0);
+                        match mem_sync(&ws, since_seq, ns, max_bytes) {
+                            Ok((latest_seq, entries)) => text_result(
+                                &json!({
+                                    "ok": true,
+                                    "action": "sync",
+                                    "epoch": epoch,
+                                    "latest_seq": latest_seq,
+                                    "entries": entries
+                                })
+                                .to_string(),
+                            ),
+                            Err(e) => text_result(&format!("error: {e}")),
+                        }
+                    }
+                }
+                "status" => {
+                    let epoch = mem_current_epoch(&ws).unwrap_or(0);
+                    if let Some(session_id) = args
+                        .get("session_id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        let vdir = resolve_vault_dir(None);
+                        let vault_opt = vdir.exists().then_some(vdir.as_path());
+                        let project = resolve_project(
+                            &vdir,
+                            &ws,
+                            args.get("project").and_then(Value::as_str),
+                        );
+                        let session_dir =
+                            resolve_session_dir(vault_opt, &project, &ws, session_id);
+                        match read_orchestrator(&session_dir) {
+                            Ok((fm, body)) => text_result(
+                                &json!({
+                                    "ok": true,
+                                    "action": "status",
+                                    "workspace": ws.display().to_string(),
+                                    "session_id": fm.session_id,
+                                    "project": fm.project,
+                                    "epoch": epoch,
+                                    "tasks": fm.tasks,
+                                    "body": body
+                                })
+                                .to_string(),
+                            ),
+                            Err(e) => text_result(&format!("error: {e}")),
+                        }
+                    } else {
+                        text_result(
+                            &json!({
+                                "ok": true,
+                                "action": "status",
+                                "workspace": ws.display().to_string(),
+                                "epoch": epoch,
+                                "status": "ready"
+                            })
+                            .to_string(),
+                        )
+                    }
+                }
+                "merge" => {
+                    let epoch = mem_current_epoch(&ws).unwrap_or(0);
+                    text_result(
+                        &json!({
+                            "ok": true,
+                            "action": "merge",
+                            "workspace": ws.display().to_string(),
+                            "epoch": epoch,
+                            "status": "ready",
+                            "note": "Use pctx_swarm plan/slice/publish/sync/status for session DAG and redb coordination; daemon swarm runner binds merge."
+                        })
+                        .to_string(),
+                    )
+                }
                 _ => text_result(&format!("error: unknown pctx_swarm action '{action}'")),
             }
         }
         "pctx_browser" => {
             let action = args.get("action").and_then(Value::as_str).unwrap_or("");
             match action {
-                "inspect" | "run_playbook" | "run_recipe" | "save_recipe" => text_result(
+                "save_recipe" => {
+                    let Some(name) = args
+                        .get("recipe")
+                        .or_else(|| args.get("name"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    else {
+                        return text_result(
+                            "error: pctx_browser save_recipe requires 'recipe' (or 'name')",
+                        );
+                    };
+                    let url_pattern = args
+                        .get("url_pattern")
+                        .or_else(|| args.get("url"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("*");
+                    let steps_json = if let Some(steps) = args.get("steps") {
+                        serde_json::to_string(steps).unwrap_or_else(|_| "[]".to_string())
+                    } else if let Some(s) = args.get("steps_json").and_then(Value::as_str) {
+                        s.to_string()
+                    } else {
+                        "[]".to_string()
+                    };
+                    let fallbacks_json = if let Some(fb) = args.get("fallbacks") {
+                        serde_json::to_string(fb).unwrap_or_else(|_| "[]".to_string())
+                    } else if let Some(s) = args.get("fallbacks_json").and_then(Value::as_str) {
+                        s.to_string()
+                    } else {
+                        "[]".to_string()
+                    };
+                    let now = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs() as i64;
+                    match BrainStore::open(&ws).and_then(|s| {
+                        s.conn()
+                            .execute(
+                                "INSERT INTO browser_recipes (name, url_pattern, steps_json, fallbacks_json, last_used_at)
+                                 VALUES (?1, ?2, ?3, ?4, ?5)
+                                 ON CONFLICT(name) DO UPDATE SET
+                                     url_pattern = excluded.url_pattern,
+                                     steps_json = excluded.steps_json,
+                                     fallbacks_json = excluded.fallbacks_json,
+                                     last_used_at = excluded.last_used_at",
+                                params![name, url_pattern, steps_json, fallbacks_json, now],
+                            )
+                            .map_err(|e| crate::types::PctxError::Config(format!("save_recipe failed: {e}")))?;
+                        Ok(())
+                    }) {
+                        Ok(()) => {
+                            let steps_val: Value =
+                                serde_json::from_str(&steps_json).unwrap_or_else(|_| json!([]));
+                            let fallbacks_val: Value =
+                                serde_json::from_str(&fallbacks_json).unwrap_or_else(|_| json!([]));
+                            text_result(
+                                &json!({
+                                    "ok": true,
+                                    "action": "save_recipe",
+                                    "workspace": ws.display().to_string(),
+                                    "name": name,
+                                    "url_pattern": url_pattern,
+                                    "steps": steps_val,
+                                    "fallbacks": fallbacks_val,
+                                    "last_used_at": now,
+                                    "db_path": ws.join(".pctx").join("brain.db").display().to_string()
+                                })
+                                .to_string(),
+                            )
+                        }
+                        Err(e) => text_result(&format!("error: {e}")),
+                    }
+                }
+                "run_recipe" => {
+                    let Some(name) = args
+                        .get("recipe")
+                        .or_else(|| args.get("name"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    else {
+                        return text_result(
+                            "error: pctx_browser run_recipe requires 'recipe' (or 'name')",
+                        );
+                    };
+                    let now = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs() as i64;
+                    match BrainStore::open(&ws).and_then(|s| {
+                        let row: std::result::Result<
+                            (String, String, String, String, i64, i64, Option<i64>),
+                            rusqlite::Error,
+                        > = s.conn().query_row(
+                            "SELECT name, url_pattern, steps_json, fallbacks_json, success_count, fail_count, last_used_at
+                             FROM browser_recipes
+                             WHERE name = ?1",
+                            params![name],
+                            |r| {
+                                Ok((
+                                    r.get(0)?,
+                                    r.get(1)?,
+                                    r.get(2)?,
+                                    r.get(3)?,
+                                    r.get(4)?,
+                                    r.get(5)?,
+                                    r.get(6)?,
+                                ))
+                            },
+                        );
+                        match row {
+                            Ok(rec) => {
+                                let _ = s.conn().execute(
+                                    "UPDATE browser_recipes SET last_used_at = ?2 WHERE name = ?1",
+                                    params![name, now],
+                                );
+                                Ok(Some(rec))
+                            }
+                            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+                            Err(e) => Err(crate::types::PctxError::Config(format!(
+                                "run_recipe query failed: {e}"
+                            ))),
+                        }
+                    }) {
+                        Ok(Some((
+                            rname,
+                            url_pattern,
+                            steps_json,
+                            fallbacks_json,
+                            success_count,
+                            fail_count,
+                            _prev_used,
+                        ))) => {
+                            let steps_val: Value =
+                                serde_json::from_str(&steps_json).unwrap_or_else(|_| json!([]));
+                            let fallbacks_val: Value =
+                                serde_json::from_str(&fallbacks_json).unwrap_or_else(|_| json!([]));
+                            text_result(
+                                &json!({
+                                    "ok": true,
+                                    "action": "run_recipe",
+                                    "workspace": ws.display().to_string(),
+                                    "name": rname,
+                                    "url_pattern": url_pattern,
+                                    "steps": steps_val,
+                                    "fallbacks": fallbacks_val,
+                                    "success_count": success_count,
+                                    "fail_count": fail_count,
+                                    "last_used_at": now,
+                                    "status": "no_cdp_endpoint",
+                                    "note": "Recipe loaded from SQLite browser_recipes; attach a live CDP endpoint to execute steps."
+                                })
+                                .to_string(),
+                            )
+                        }
+                        Ok(None) => {
+                            text_result(&format!("error: browser recipe '{name}' not found"))
+                        }
+                        Err(e) => text_result(&format!("error: {e}")),
+                    }
+                }
+                "inspect" | "run_playbook" => text_result(
                     &json!({
                         "ok": true,
                         "action": action,
@@ -800,8 +1313,8 @@ pub fn dispatch_tool(name: &str, args: &Value, default_ws: &Path, rules_dir: &Pa
                         "url": args.get("url").cloned().unwrap_or(Value::Null),
                         "recipe": args.get("recipe").cloned().unwrap_or(Value::Null),
                         "max_tokens": args.get("max_tokens").and_then(Value::as_u64).unwrap_or(800),
-                        "status": "pending_browser_binding",
-                        "note": "Ready to bind to pctx-browser CDP/playbook/recipe runner."
+                        "status": "no_cdp_endpoint",
+                        "note": "No live CDP endpoint attached; attach pctx-browser CDP runner to execute."
                     })
                     .to_string(),
                 ),
@@ -1015,6 +1528,17 @@ pub fn format_prepare_compact(pkg: &PreparedPackage) -> String {
     out
 }
 
+fn json_str_vec(val: Option<&Value>) -> Vec<String> {
+    val.and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(ToString::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn text_result(s: &str) -> Value {
     json!({ "content": [{ "type": "text", "text": s }] })
 }
@@ -1186,6 +1710,199 @@ mod tests {
             &rules,
         );
         assert!(sk["content"][0]["text"].as_str().unwrap().contains("hello"));
+
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn v4_swarm_lifecycle_and_browser_recipes_persist() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let ws = std::env::temp_dir().join(format!("pctx_v4_wired_{nanos}"));
+        let rules = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../rules");
+        fs::create_dir_all(ws.join("src")).unwrap();
+        fs::write(
+            ws.join("src/service.rs"),
+            "pub fn handle_request(x: i32) -> i32 {\n    x + 1\n}\n",
+        )
+        .unwrap();
+        let ws_str = ws.display().to_string();
+
+        // 1. pctx_swarm plan
+        let plan_res = dispatch_tool(
+            "pctx_swarm",
+            &json!({
+                "action": "plan",
+                "workspace": ws_str,
+                "session_id": "sess-mcp-1",
+                "tasks": [
+                    { "id": "t1", "role": "backend", "depends_on": [] },
+                    { "id": "t2", "role": "tests", "depends_on": ["t1"] }
+                ]
+            }),
+            &ws,
+            &rules,
+        );
+        let plan_json: Value =
+            serde_json::from_str(plan_res["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(plan_json["ok"], true);
+        assert_eq!(plan_json["tasks_count"], 2);
+        let orch_path = PathBuf::from(plan_json["orchestrator_path"].as_str().unwrap());
+        assert!(orch_path.exists());
+
+        // 2. pctx_swarm slice
+        let slice_res = dispatch_tool(
+            "pctx_swarm",
+            &json!({
+                "action": "slice",
+                "workspace": ws_str,
+                "worker_id": "w-backend",
+                "role": "backend",
+                "seeds": ["src/service.rs"],
+                "budget_tokens": 1200
+            }),
+            &ws,
+            &rules,
+        );
+        let slice_json: Value =
+            serde_json::from_str(slice_res["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(slice_json["worker_id"], "w-backend");
+        assert_eq!(slice_json["budget_tokens"], 1200);
+        assert!(slice_json["serialized"]
+            .as_str()
+            .unwrap()
+            .contains("handle_request"));
+
+        // 3. pctx_swarm publish (facts + worker result)
+        let pub_res = dispatch_tool(
+            "pctx_swarm",
+            &json!({
+                "action": "publish",
+                "workspace": ws_str,
+                "session_id": "sess-mcp-1",
+                "task_id": "t1",
+                "role": "backend",
+                "agent_id": "w-backend",
+                "assigned_slice": "src/service.rs",
+                "summary": "Implemented handle_request",
+                "facts": [
+                    {
+                        "namespace": "contracts",
+                        "key": "service_sig",
+                        "value": "handle_request(i32)->i32"
+                    }
+                ]
+            }),
+            &ws,
+            &rules,
+        );
+        let pub_json: Value =
+            serde_json::from_str(pub_res["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(pub_json["ok"], true);
+        assert_eq!(pub_json["facts_count"], 1);
+        assert_eq!(pub_json["tasks"][0]["status"], "done");
+        assert_eq!(pub_json["tasks"][1]["status"], "ready");
+
+        // 4. pctx_swarm sync
+        let sync_res = dispatch_tool(
+            "pctx_swarm",
+            &json!({
+                "action": "sync",
+                "workspace": ws_str,
+                "since_seq": 0,
+                "namespace": "contracts"
+            }),
+            &ws,
+            &rules,
+        );
+        let sync_json: Value =
+            serde_json::from_str(sync_res["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(sync_json["ok"], true);
+        assert_eq!(sync_json["epoch"], 0);
+        let entries = sync_json["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0]["key"], "service_sig");
+
+        // 5. pctx_swarm status (with session_id reads orchestrator.md + epoch)
+        let status_res = dispatch_tool(
+            "pctx_swarm",
+            &json!({
+                "action": "status",
+                "workspace": ws_str,
+                "session_id": "sess-mcp-1"
+            }),
+            &ws,
+            &rules,
+        );
+        let status_json: Value =
+            serde_json::from_str(status_res["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(status_json["ok"], true);
+        assert_eq!(status_json["session_id"], "sess-mcp-1");
+        assert_eq!(status_json["epoch"], 0);
+        assert_eq!(status_json["tasks"][0]["status"], "done");
+        assert_eq!(status_json["tasks"][1]["status"], "ready");
+
+        // 6. pctx_browser save_recipe -> run_recipe via SQLite brain.db
+        let save_res = dispatch_tool(
+            "pctx_browser",
+            &json!({
+                "action": "save_recipe",
+                "workspace": ws_str,
+                "recipe": "login-flow",
+                "url": "https://example.com/login",
+                "steps": [
+                    { "op": "fill", "selector": "#user", "value": "alice" },
+                    { "op": "click", "selector": "#submit" }
+                ],
+                "fallbacks": [
+                    { "op": "click", "selector": "button[type=submit]" }
+                ]
+            }),
+            &ws,
+            &rules,
+        );
+        let save_json: Value =
+            serde_json::from_str(save_res["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(save_json["ok"], true);
+        assert_eq!(save_json["name"], "login-flow");
+        assert!(ws.join(".pctx/brain.db").exists());
+
+        let run_res = dispatch_tool(
+            "pctx_browser",
+            &json!({
+                "action": "run_recipe",
+                "workspace": ws_str,
+                "recipe": "login-flow"
+            }),
+            &ws,
+            &rules,
+        );
+        let run_json: Value =
+            serde_json::from_str(run_res["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(run_json["ok"], true);
+        assert_eq!(run_json["name"], "login-flow");
+        assert_eq!(run_json["url_pattern"], "https://example.com/login");
+        assert_eq!(run_json["steps"].as_array().unwrap().len(), 2);
+        assert_eq!(run_json["fallbacks"].as_array().unwrap().len(), 1);
+        assert_eq!(run_json["status"], "no_cdp_endpoint");
+
+        // Missing recipe returns error
+        let missing_res = dispatch_tool(
+            "pctx_browser",
+            &json!({
+                "action": "run_recipe",
+                "workspace": ws_str,
+                "recipe": "does-not-exist"
+            }),
+            &ws,
+            &rules,
+        );
+        assert!(missing_res["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("not found"));
 
         let _ = fs::remove_dir_all(&ws);
     }
