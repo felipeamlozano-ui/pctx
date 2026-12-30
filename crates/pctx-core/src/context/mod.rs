@@ -17,8 +17,13 @@ use crate::core::math::{
     ContextScorer, HealthBreakdown, OptimalHorizonSolver, ScorerConfig, SolverOutput,
     TurnTelemetry,
 };
-use crate::core::packer::{DegradationLevel, KvPrefixPacker, SelectedUnit, Tier};
-use crate::core::ports::{ApproxTokenizer, FileDiff};
+use crate::core::packer::{
+    ContextCandidate, ContextPacker, DegradationLevel, KvPrefixPacker, PackerConfig, SelectedUnit,
+    Tier,
+};
+use crate::core::ports::{
+    ApproxTokenizer, AstParser, FileDiff, SkeletonOutput, SymbolNode, TiktokenTokenizer, Tokenizer,
+};
 use crate::stages::{
     artifactize::ArtifactizeStage, contract::ContractStage, deentity::DeentityStage,
     normalize::NormalizeStage, scope::ScopeStage,
@@ -90,6 +95,36 @@ struct CachedFile {
 static WORKSPACE_CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedFile>>> = OnceLock::new();
 static AST_CACHE: OnceLock<AstCache> = OnceLock::new();
 static PREFIX_HASH_CACHE: OnceLock<Mutex<HashMap<PathBuf, Vec<Blake3Hash>>>> = OnceLock::new();
+static TOKENIZER: OnceLock<Option<TiktokenTokenizer>> = OnceLock::new();
+
+fn active_tokenizer() -> &'static dyn Tokenizer {
+    let maybe = TOKENIZER.get_or_init(|| TiktokenTokenizer::try_new().ok());
+    match maybe.as_ref() {
+        Some(tok) => tok,
+        None => &ApproxTokenizer,
+    }
+}
+
+struct CachedAstParser<'a> {
+    inner: AstSkeletonizer,
+    cache: &'a AstCache,
+}
+
+impl AstParser for CachedAstParser<'_> {
+    fn parse_symbols(&self, language: &str, content: &str) -> Result<Vec<SymbolNode>> {
+        let out = self
+            .inner
+            .skeletonize_cached(language, content, self.cache)?;
+        Ok(out.symbols.clone())
+    }
+
+    fn skeletonize(&self, language: &str, content: &str) -> Result<SkeletonOutput> {
+        let out = self
+            .inner
+            .skeletonize_cached(language, content, self.cache)?;
+        Ok((*out).clone())
+    }
+}
 
 fn extract_symbols(path: &Path, content: &str) -> Vec<String> {
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
@@ -291,24 +326,10 @@ pub fn prepare(prompt: &str, ctx: &Ctx) -> Result<PreparedPackage> {
         e.id = idx;
     }
 
-    let mut summary_lines = Vec::new();
-    let mut used = compiled.intent.raw.len();
     let budget = ctx.profile.budget_bytes;
-    let mut kept = Vec::new();
-
-    for e in entries {
-        let line = if e.symbols.is_empty() {
-            format!("[#{}] {} ({}B)", e.id, e.path, e.bytes)
-        } else {
-            format!("[#{}] {} ({}B): {}", e.id, e.path, e.bytes, e.symbols.join(", "))
-        };
-        if used + line.len() + 1 > budget {
-            break;
-        }
-        used += line.len() + 1;
-        summary_lines.push(line);
-        kept.push(e);
-    }
+    let tok = active_tokenizer();
+    let remaining_bytes = budget.saturating_sub(compiled.intent.raw.len());
+    let (summary_lines, kept) = pack_entries_with_knapsack(entries, remaining_bytes, tok);
 
     let context_summary = summary_lines.join("\n");
     let package_bytes = compiled.intent.raw.len() + context_summary.len();
@@ -326,24 +347,19 @@ pub fn prepare(prompt: &str, ctx: &Ctx) -> Result<PreparedPackage> {
         path: "__prompt__".to_string(),
         tier: Tier::Immutable,
         level: DegradationLevel::FullFile,
-        tokens: compiled.intent.raw.len().div_ceil(4),
+        tokens: tok.count_tokens(&compiled.intent.raw),
         density: f64::INFINITY,
         content: compiled.intent.raw.clone(),
     });
-    for e in &kept {
-        let line = if e.symbols.is_empty() {
-            format!("[#{}] {} ({}B)", e.id, e.path, e.bytes)
-        } else {
-            format!("[#{}] {} ({}B): {}", e.id, e.path, e.bytes, e.symbols.join(", "))
-        };
+    for (e, line) in kept.iter().zip(summary_lines.iter()) {
         units.push(SelectedUnit {
             id: e.path.clone(),
             path: e.path.clone(),
             tier: Tier::SemiStable,
             level: DegradationLevel::SymbolSummary,
-            tokens: line.len().div_ceil(4),
+            tokens: tok.count_tokens(line),
             density: e.score as f64,
-            content: line,
+            content: line.clone(),
         });
     }
     let prefix_store = PREFIX_HASH_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
@@ -458,6 +474,91 @@ pub fn expand_file(workspace: &Path, rel_path: &str, start_line: usize, max_line
         prefix_cache_hit_ratio: None,
     });
     Ok(out)
+}
+
+fn format_entry_line(e: &FileEntry) -> String {
+    if e.symbols.is_empty() {
+        format!("[#{}] {} ({}B)", e.id, e.path, e.bytes)
+    } else {
+        format!(
+            "[#{}] {} ({}B): {}",
+            e.id,
+            e.path,
+            e.bytes,
+            e.symbols.join(", ")
+        )
+    }
+}
+
+fn pack_entries_with_knapsack(
+    entries: Vec<FileEntry>,
+    remaining_bytes: usize,
+    tokenizer: &dyn Tokenizer,
+) -> (Vec<String>, Vec<FileEntry>) {
+    if entries.is_empty() || remaining_bytes == 0 {
+        return (Vec::new(), Vec::new());
+    }
+
+    let mut by_path: HashMap<String, FileEntry> = HashMap::with_capacity(entries.len());
+    let mut candidates: Vec<ContextCandidate> = Vec::with_capacity(entries.len());
+    for e in entries {
+        let line = format_entry_line(&e);
+        candidates.push(ContextCandidate {
+            id: e.path.clone(),
+            path: e.path.clone(),
+            tier: if e.score >= 10 {
+                Tier::Active
+            } else {
+                Tier::SemiStable
+            },
+            relevance: (e.score.max(1)) as f64,
+            age_turns: 0,
+            is_active: false,
+            dependencies: Vec::new(),
+            full_content: line.clone(),
+            skeleton_content: None,
+            symbol_summary: line,
+        });
+        by_path.insert(e.path.clone(), e);
+    }
+
+    let budget_tokens = remaining_bytes.div_ceil(4);
+    let packer = ContextPacker::new(PackerConfig::default());
+    let selected = packer.pack(&candidates, budget_tokens, tokenizer);
+
+    let mut summary_lines = Vec::new();
+    let mut kept = Vec::new();
+    let mut used_bytes = 0usize;
+    for unit in selected {
+        if used_bytes + unit.content.len() + 1 > remaining_bytes {
+            continue;
+        }
+        if let Some(entry) = by_path.remove(&unit.path) {
+            used_bytes += unit.content.len() + 1;
+            summary_lines.push(unit.content);
+            kept.push(entry);
+        }
+    }
+
+    (summary_lines, kept)
+}
+
+pub fn skeletonize_workspace_file(workspace: &Path, rel_path: &str) -> Result<String> {
+    let rel = Path::new(rel_path);
+    if rel.is_absolute()
+        || rel
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(crate::types::PctxError::PathEscape(rel_path.to_string()));
+    }
+    let full = crate::types::ensure_contained(workspace, &workspace.join(rel))?;
+    let content = fs::read_to_string(&full)?;
+    let ext = full.extension().and_then(|e| e.to_str()).unwrap_or("");
+    let lang = AstSkeletonizer::language_for_ext(ext);
+    let cache = AST_CACHE.get_or_init(AstCache::new);
+    let skel = AstSkeletonizer::new().skeletonize_cached(lang, &content, cache)?;
+    Ok(skel.skeleton.clone())
 }
 
 pub fn log_restore_metric(
@@ -616,9 +717,12 @@ pub fn compile_workspace_handoff(
         }
     }
 
-    let _cache = AST_CACHE.get_or_init(AstCache::new);
-    let ast = AstSkeletonizer::new();
-    let tok = ApproxTokenizer;
+    let cache = AST_CACHE.get_or_init(AstCache::new);
+    let ast = CachedAstParser {
+        inner: AstSkeletonizer::new(),
+        cache,
+    };
+    let tok = active_tokenizer();
     let input = HandoffInput {
         session_id: workspace
             .file_name()
@@ -645,7 +749,7 @@ pub fn compile_workspace_handoff(
         target_max_tokens: max_tokens,
     };
 
-    Ok(HandoffCompiler.compile(&input, &ast, &tok))
+    Ok(HandoffCompiler.compile(&input, &ast, tok))
 }
 
 fn now_ms() -> u128 {

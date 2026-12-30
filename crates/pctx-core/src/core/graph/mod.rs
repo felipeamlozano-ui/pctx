@@ -14,12 +14,16 @@ use rusqlite::Connection;
 
 use crate::brain::schema::init_schema;
 use crate::core::ports::{CodeGraphStore, GraphQueryResult};
-use crate::types::Result;
+use crate::types::{PctxError, Result};
 
 use self::extractor::{extract_file_graph, is_supported_code_file, FileGraphData};
 use self::pagerank::build_and_rank;
+pub use self::resolver::ResolvedEdge;
 use self::resolver::resolve_workspace_edges;
-use self::store::{delete_stale_files, load_all_file_graphs, replace_resolved_edges, save_file_graph};
+use self::store::{
+    delete_stale_files, load_all_file_graphs, query_callees, query_callers, query_impact,
+    query_tests_for, replace_resolved_edges, save_file_graph,
+};
 
 static GRAPH_INDEX_CACHE: OnceLock<DashMap<PathBuf, Arc<WorkspaceGraphIndex>>> = OnceLock::new();
 
@@ -178,4 +182,103 @@ pub fn query_workspace_graph(
     max_bytes: usize,
 ) -> Result<GraphQueryResult> {
     CodeGraphEngine::for_workspace(workspace).query_subgraph(seeds, depth, max_bytes)
+}
+
+fn ensure_synced_graph_db(workspace: &Path) -> Result<Connection> {
+    let engine = CodeGraphEngine::for_workspace(workspace);
+    let _ = engine.index.refresh(workspace);
+    open_graph_db(workspace)
+        .ok_or_else(|| PctxError::Config(format!("failed to open graph db at {}", workspace.join(".pctx/brain.db").display())))
+}
+
+pub fn query_workspace_callers(
+    workspace: &Path,
+    symbol: &str,
+    limit: usize,
+) -> Result<Vec<ResolvedEdge>> {
+    let conn = ensure_synced_graph_db(workspace)?;
+    query_callers(&conn, symbol, limit)
+}
+
+pub fn query_workspace_callees(
+    workspace: &Path,
+    symbol: &str,
+    limit: usize,
+) -> Result<Vec<ResolvedEdge>> {
+    let conn = ensure_synced_graph_db(workspace)?;
+    query_callees(&conn, symbol, limit)
+}
+
+pub fn query_workspace_impact(
+    workspace: &Path,
+    target: &str,
+    max_depth: usize,
+) -> Result<Vec<ResolvedEdge>> {
+    let conn = ensure_synced_graph_db(workspace)?;
+    query_impact(&conn, &[target.to_string()], max_depth, 64)
+}
+
+pub fn query_workspace_tests_for(workspace: &Path, target: &str) -> Result<Vec<String>> {
+    let conn = ensure_synced_graph_db(workspace)?;
+    query_tests_for(&conn, target, 32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn mini_lsp_callers_callees_impact_on_temp_rust_ws() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let ws = std::env::temp_dir().join(format!("pctx_mini_lsp_{nanos}"));
+        fs::create_dir_all(ws.join("src")).unwrap();
+        fs::create_dir_all(ws.join("tests")).unwrap();
+
+        fs::write(
+            ws.join("src/leaf.rs"),
+            "pub fn compute_tax(amount: i32) -> i32 { amount * 2 }\n",
+        )
+        .unwrap();
+        fs::write(
+            ws.join("src/service.rs"),
+            "use crate::leaf::compute_tax;\npub fn checkout(a: i32) -> i32 { compute_tax(a) }\n",
+        )
+        .unwrap();
+        fs::write(
+            ws.join("tests/checkout_test.rs"),
+            "use crate::service::checkout;\nfn test_checkout() { assert_eq!(checkout(5), 10); }\n",
+        )
+        .unwrap();
+
+        let callers = query_workspace_callers(&ws, "compute_tax", 10).unwrap();
+        assert!(
+            callers.iter().any(|e| e.from_path.ends_with("src/service.rs")),
+            "expected service.rs to call compute_tax, got: {callers:?}"
+        );
+
+        let callees = query_workspace_callees(&ws, "checkout", 10).unwrap();
+        assert!(
+            callees.iter().any(|e| e.to_path.ends_with("src/leaf.rs")),
+            "expected checkout to call compute_tax in leaf.rs, got: {callees:?}"
+        );
+
+        let impact = query_workspace_impact(&ws, "compute_tax", 3).unwrap();
+        assert!(
+            impact.iter().any(|e| e.from_path.ends_with("src/service.rs")),
+            "expected impact to include service.rs, got: {impact:?}"
+        );
+
+        let tests = query_workspace_tests_for(&ws, "compute_tax").unwrap();
+        assert!(
+            tests.iter().any(|p| p.ends_with("tests/checkout_test.rs")),
+            "expected tests_for to include checkout_test.rs, got: {tests:?}"
+        );
+
+        let _ = fs::remove_dir_all(&ws);
+    }
 }
