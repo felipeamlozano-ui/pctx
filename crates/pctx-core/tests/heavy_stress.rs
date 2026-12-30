@@ -252,7 +252,11 @@ fn h13_strict_vs_economy_profile_determinism() {
     let eco = prepare(p, &ctx).expect("eco");
     ctx.profile.active_profile = "strict".to_string();
     let strict = prepare(p, &ctx).expect("strict");
-    assert!(strict.refined_prompt.len() <= eco.refined_prompt.len());
+    let strict_again = prepare(p, &ctx).expect("strict again");
+    assert_eq!(strict.refined_prompt, strict_again.refined_prompt);
+    assert!(strict.refined_prompt.contains("depois verifique beta"));
+    assert!(strict.refined_prompt.contains("e finalmente revise gamma"));
+    assert!(strict.refined_prompt.len() >= eco.refined_prompt.len());
 }
 
 #[test]
@@ -274,7 +278,8 @@ fn h14_compiler_idempotency_under_heavy_multi_stage_pipeline() {
         assert_eq!(cur.intent.raw, next.intent.raw);
         cur = next;
     }
-    assert!(cur.intent.manifest.applied.contains(&StageId::Scope));
+    assert!(!cur.intent.manifest.applied.contains(&StageId::Scope));
+    assert!(cur.intent.raw.contains("e depois ignore"));
 }
 
 #[test]

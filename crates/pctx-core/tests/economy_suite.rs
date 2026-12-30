@@ -153,10 +153,12 @@ fn t07_strict_profile_applies_scope_and_contract() {
     let long_prompt = "Analise main.rs detalhadamente; depois verifique todas as outras pastas; e finalmente gere um relatório completo.";
     let pkg = prepare(long_prompt, &ctx).expect("prepare");
     assert!(pkg.refined_prompt.contains(&ctx.profile.contract_header));
+    assert!(pkg.refined_prompt.contains("depois verifique todas as outras pastas"));
+    assert!(pkg.refined_prompt.contains("e finalmente gere um relatório completo"));
 
     let raw_metrics = fs::read_to_string(ws.dir.join("runs").join("metrics.jsonl")).expect("metrics");
     let m: RunMetric = serde_json::from_str(raw_metrics.lines().last().unwrap()).expect("parse");
-    assert!(m.manifest.applied.contains(&StageId::Scope));
+    assert!(!m.manifest.applied.contains(&StageId::Scope));
     assert!(m.manifest.applied.contains(&StageId::Contract));
 }
 
