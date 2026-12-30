@@ -82,17 +82,34 @@ pub fn models_dir() -> PathBuf {
         }
     }
 
-    if let Ok(home) = std::env::var("HOME") {
-        let trimmed = home.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed).join(".pctx").join("models");
+    #[cfg(windows)]
+    {
+        if let Ok(profile) = std::env::var("USERPROFILE") {
+            let trimmed = profile.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed).join(".pctx").join("models");
+            }
+        }
+        if let Ok(home) = std::env::var("HOME") {
+            let trimmed = home.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed).join(".pctx").join("models");
+            }
         }
     }
-
-    if let Ok(profile) = std::env::var("USERPROFILE") {
-        let trimmed = profile.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed).join(".pctx").join("models");
+    #[cfg(not(windows))]
+    {
+        if let Ok(home) = std::env::var("HOME") {
+            let trimmed = home.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed).join(".pctx").join("models");
+            }
+        }
+        if let Ok(profile) = std::env::var("USERPROFILE") {
+            let trimmed = profile.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed).join(".pctx").join("models");
+            }
         }
     }
 
@@ -101,8 +118,8 @@ pub fn models_dir() -> PathBuf {
 
 /// Built-in model catalog aligned with [`crate::probe::classify_hardware`].
 ///
-/// Checksums are left `None` until release artifacts are pinned, allowing callers
-/// to supply pinned digests via [`ModelSpec::sha256`] without blocking downloads.
+/// Checksums are pinned to the HuggingFace LFS SHA-256 digests so downloads
+/// and local cache checks reject tampered or truncated artifacts.
 pub fn model_catalog() -> Vec<ModelSpec> {
     vec![
         ModelSpec {
@@ -111,40 +128,50 @@ pub fn model_catalog() -> Vec<ModelSpec> {
             url: "https://huggingface.co/minishlab/potion-base-8M/resolve/main/model.safetensors"
                 .to_string(),
             filename: "model2vec-potion-base-8m.safetensors".to_string(),
-            sha256: None,
-            approx_mb: 15,
+            sha256: Some(
+                "f65d0f325faadc1e121c319e2faa41170d3fa07d8c89abd48ca5358d9a223de2".to_string(),
+            ),
+            approx_mb: 29,
         },
         ModelSpec {
             id: "multilingual-e5-small".to_string(),
             tier: ModelTier::Embedding,
-            url: "https://huggingface.co/intfloat/multilingual-e5-small/resolve/main/onnx/model_quantized.onnx".to_string(),
+            url: "https://huggingface.co/Xenova/multilingual-e5-small/resolve/main/onnx/model_quantized.onnx".to_string(),
             filename: "multilingual-e5-small-int8.onnx".to_string(),
-            sha256: None,
-            approx_mb: 118,
+            sha256: Some(
+                "f80102d3f2a1229f387d3c81909990d8945513e347b0eab049f7de3c6f98c193".to_string(),
+            ),
+            approx_mb: 113,
         },
         ModelSpec {
             id: "minilm-reranker".to_string(),
             tier: ModelTier::Reranker,
             url: "https://huggingface.co/Xenova/ms-marco-MiniLM-L-6-v2/resolve/main/onnx/model_quantized.onnx".to_string(),
             filename: "minilm-l6-reranker-int8.onnx".to_string(),
-            sha256: None,
-            approx_mb: 23,
+            sha256: Some(
+                "e9d8ebf845c413e981c175bfe49a3bfa9b3dcce2a3ba54875ee5df5a58639fbe".to_string(),
+            ),
+            approx_mb: 22,
         },
         ModelSpec {
             id: "smollm2-360m-q4".to_string(),
             tier: ModelTier::Slm,
-            url: "https://huggingface.co/HuggingFaceTB/SmolLM2-360M-Instruct-GGUF/resolve/main/smollm2-360m-instruct-q4_k_m.gguf".to_string(),
+            url: "https://huggingface.co/bartowski/SmolLM2-360M-Instruct-GGUF/resolve/main/SmolLM2-360M-Instruct-Q4_K_M.gguf".to_string(),
             filename: "smollm2-360m-instruct-q4_k_m.gguf".to_string(),
-            sha256: None,
-            approx_mb: 270,
+            sha256: Some(
+                "2fa3f013dcdd7b99f9b237717fa0b12d75bbb89984cc1274be1471a465bac9c2".to_string(),
+            ),
+            approx_mb: 258,
         },
         ModelSpec {
             id: "gemma-3-1b-q4".to_string(),
             tier: ModelTier::Slm,
             url: "https://huggingface.co/bartowski/google_gemma-3-1b-it-GGUF/resolve/main/google_gemma-3-1b-it-Q4_K_M.gguf".to_string(),
             filename: "gemma-3-1b-it-q4_k_m.gguf".to_string(),
-            sha256: None,
-            approx_mb: 806,
+            sha256: Some(
+                "12bf0fff8815d5f73a3c9b586bd8fee8e7b248c935de70dec367679873d0f29d".to_string(),
+            ),
+            approx_mb: 769,
         },
     ]
 }
@@ -655,7 +682,8 @@ mod tests {
         let specs = recommended_models(&rec);
         assert_eq!(specs.len(), 3);
 
-        // Install only the embedding model file (no pinned checksum in default catalog).
+        // Catalog entries now pin real HuggingFace LFS SHA-256 digests, so arbitrary
+        // bytes on disk must be flagged as Corrupted.
         let emb_path = dir.join(&specs[0].filename);
         fs::write(&emb_path, b"embedding bytes").unwrap();
 
@@ -663,7 +691,7 @@ mod tests {
         assert_eq!(statuses.len(), 3);
         assert!(matches!(
             &statuses[0],
-            ModelStatus::Installed { id, sha256_ok: true, .. } if id == "multilingual-e5-small"
+            ModelStatus::Corrupted { id, .. } if id == "multilingual-e5-small"
         ));
         assert!(matches!(
             &statuses[1],
@@ -674,14 +702,25 @@ mod tests {
             ModelStatus::Missing { id, .. } if id == "smollm2-360m-q4"
         ));
 
-        // Verify Corrupted detection when a pinned checksum does not match.
+        // Verify Installed detection when the pinned checksum matches.
         let mut pinned = specs[0].clone();
-        pinned.sha256 = Some("f".repeat(64));
-        let corrupted = model_status_in(&pinned, &dir);
+        pinned.sha256 = Some(sha256_bytes(b"embedding bytes"));
+        let installed = model_status_in(&pinned, &dir);
         assert!(matches!(
-            corrupted,
-            ModelStatus::Corrupted { ref id, .. } if id == "multilingual-e5-small"
+            installed,
+            ModelStatus::Installed { ref id, sha256_ok: true, .. } if id == "multilingual-e5-small"
         ));
+
+        // Verify every catalog entry pins a valid 64-char lowercase hex SHA-256 digest.
+        for spec in model_catalog() {
+            let digest = spec.sha256.expect("catalog model must pin sha256");
+            assert_eq!(digest.len(), 64, "invalid sha256 length for {}", spec.id);
+            assert!(
+                digest.bytes().all(|b| b.is_ascii_hexdigit()),
+                "invalid sha256 hex for {}",
+                spec.id
+            );
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

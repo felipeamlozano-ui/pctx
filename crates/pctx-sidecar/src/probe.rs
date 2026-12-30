@@ -146,6 +146,7 @@ pub fn classify_hardware(info: &HardwareInfo) -> ProbeRecommendation {
 /// On Linux this reads `/proc/meminfo` and `/proc/cpuinfo`. On other platforms
 /// safe defaults are returned (falling back to `Modest` unless GPU hints are supplied).
 pub fn probe_system() -> ProbeRecommendation {
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
     let mut info = HardwareInfo {
         cpu_cores: std::thread::available_parallelism()
             .map(|n| n.get())
