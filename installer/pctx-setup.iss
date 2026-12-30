@@ -20,7 +20,7 @@ DefaultGroupName={#MyAppName}
 PrivilegesRequired=lowest
 OutputDir={#RootDir}\dist
 OutputBaseFilename=pctx-v4-Control-Center-Setup
-SetupIconFile={#RootDir}\crates\pctx-desktop-native\assets\icon.ico
+SetupIconFile={#RootDir}\crates\pctx-desktop\src-tauri\icons\icon.ico
 UninstallDisplayIcon={app}\{#MyAppExeName}
 UninstallDisplayName={#MyAppName}
 Compression=lzma2/ultra64
@@ -38,7 +38,8 @@ Name: "desktopicon"; Description: "Criar atalho na Área de Trabalho"; GroupDesc
 Name: "configuremcp"; Description: "Configurar MCP v4, hooks e skill no Antigravity (pctx setup)"; GroupDescription: "Integração:"; Flags: checkedonce
 
 [Files]
-Source: "{#RootDir}\crates\pctx-desktop-native\target\release\pctx-desktop.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#RootDir}\crates\pctx-desktop\src-tauri\target\release\pctx-desktop.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#RootDir}\crates\pctx-desktop\src-tauri\target\release\WebView2Loader.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#RootDir}\target\release\pctx.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#RootDir}\rules\*"; DestDir: "{code:GetPctxRulesDir}"; Flags: ignoreversion recursesubdirs createallsubdirs
 

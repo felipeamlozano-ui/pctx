@@ -60,10 +60,10 @@ if ($AutoRule) { $SetupArgs += "--auto-rule" }
 & $Dest @SetupArgs
 if ($LASTEXITCODE -ne 0) { throw "Falha no pctx setup" }
 
-# Instala o app desktop nativo em Rust (pctx-desktop.exe) e cria atalhos no Menu Iniciar e Area de Trabalho
-$DesktopSrc = Join-Path $Root "crates\pctx-desktop-native\target\release\pctx-desktop.exe"
+# Instala o app desktop (Tauri v2 / WebView2, Liquid Glass) e cria atalhos no Menu Iniciar e Area de Trabalho
+$DesktopSrc = Join-Path $Root "crates\pctx-desktop\src-tauri\target\release\pctx-desktop.exe"
 if (-not (Test-Path $DesktopSrc)) {
-    $DesktopSrc = Join-Path $Root "crates\pctx-desktop\src-tauri\target\release\pctx-desktop.exe"
+    $DesktopSrc = Join-Path $Root "crates\pctx-desktop-native\target\release\pctx-desktop.exe"
 }
 $DesktopDest = Join-Path $BinDir "pctx-desktop.exe"
 if (Test-Path $DesktopSrc) {
