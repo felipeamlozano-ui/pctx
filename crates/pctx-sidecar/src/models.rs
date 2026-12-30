@@ -41,6 +41,12 @@ pub struct ModelSpec {
     /// Optional expected lowercase hex SHA-256 digest.
     /// When `Some`, downloads and cache checks verify against this digest.
     pub sha256: Option<String>,
+    /// Optional URL for a companion `tokenizer.json` artifact.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokenizer_url: Option<String>,
+    /// Optional expected lowercase hex SHA-256 digest for `tokenizer.json`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokenizer_sha256: Option<String>,
     pub approx_mb: u64,
 }
 
@@ -116,6 +122,38 @@ pub fn models_dir() -> PathBuf {
     PathBuf::from(".pctx").join("models")
 }
 
+/// Return the canonical per-model directory `<base>/<model_id>`.
+pub fn model_subdir(base_dir: &Path, id: &str) -> PathBuf {
+    base_dir.join(id)
+}
+
+/// Resolve an already-installed model weight path, checking `<base>/<id>/<filename>`
+/// first and falling back to the legacy flat `<base>/<filename>` layout.
+pub fn resolve_model_path(spec: &ModelSpec, base_dir: &Path) -> PathBuf {
+    let nested = model_subdir(base_dir, &spec.id).join(&spec.filename);
+    if nested.is_file() {
+        return nested;
+    }
+    let flat = base_dir.join(&spec.filename);
+    if flat.is_file() {
+        return flat;
+    }
+    nested
+}
+
+/// Resolve the companion `tokenizer.json` path for `spec`.
+pub fn resolve_tokenizer_path(spec: &ModelSpec, base_dir: &Path) -> PathBuf {
+    let nested = model_subdir(base_dir, &spec.id).join("tokenizer.json");
+    if nested.is_file() {
+        return nested;
+    }
+    let flat = base_dir.join(format!("{}-tokenizer.json", spec.id));
+    if flat.is_file() {
+        return flat;
+    }
+    nested
+}
+
 /// Built-in model catalog aligned with [`crate::probe::classify_hardware`].
 ///
 /// Checksums are pinned to the HuggingFace LFS SHA-256 digests so downloads
@@ -131,6 +169,13 @@ pub fn model_catalog() -> Vec<ModelSpec> {
             sha256: Some(
                 "f65d0f325faadc1e121c319e2faa41170d3fa07d8c89abd48ca5358d9a223de2".to_string(),
             ),
+            tokenizer_url: Some(
+                "https://huggingface.co/minishlab/potion-base-8M/resolve/main/tokenizer.json"
+                    .to_string(),
+            ),
+            tokenizer_sha256: Some(
+                "e67e803f624fb4d67dea1c730d06e1067e1b14d830e2c2202569e3ef0f70bb50".to_string(),
+            ),
             approx_mb: 29,
         },
         ModelSpec {
@@ -140,6 +185,13 @@ pub fn model_catalog() -> Vec<ModelSpec> {
             filename: "multilingual-e5-small-int8.onnx".to_string(),
             sha256: Some(
                 "f80102d3f2a1229f387d3c81909990d8945513e347b0eab049f7de3c6f98c193".to_string(),
+            ),
+            tokenizer_url: Some(
+                "https://huggingface.co/Xenova/multilingual-e5-small/resolve/main/tokenizer.json"
+                    .to_string(),
+            ),
+            tokenizer_sha256: Some(
+                "0b44a9d7b51c3c62626640cda0e2c2f70fdacdc25bbbd68038369d14ebdf4c39".to_string(),
             ),
             approx_mb: 113,
         },
@@ -151,6 +203,13 @@ pub fn model_catalog() -> Vec<ModelSpec> {
             sha256: Some(
                 "e9d8ebf845c413e981c175bfe49a3bfa9b3dcce2a3ba54875ee5df5a58639fbe".to_string(),
             ),
+            tokenizer_url: Some(
+                "https://huggingface.co/Xenova/ms-marco-MiniLM-L-6-v2/resolve/main/tokenizer.json"
+                    .to_string(),
+            ),
+            tokenizer_sha256: Some(
+                "d241a60d5e8f04cc1b2b3e9ef7a4921b27bf526d9f6050ab90f9267a1f9e5c66".to_string(),
+            ),
             approx_mb: 22,
         },
         ModelSpec {
@@ -160,6 +219,13 @@ pub fn model_catalog() -> Vec<ModelSpec> {
             filename: "smollm2-360m-instruct-q4_k_m.gguf".to_string(),
             sha256: Some(
                 "2fa3f013dcdd7b99f9b237717fa0b12d75bbb89984cc1274be1471a465bac9c2".to_string(),
+            ),
+            tokenizer_url: Some(
+                "https://huggingface.co/HuggingFaceTB/SmolLM2-360M-Instruct/resolve/main/tokenizer.json"
+                    .to_string(),
+            ),
+            tokenizer_sha256: Some(
+                "9ca9acddb6525a194ec8ac7a87f24fbba7232a9a15ffa1af0c1224fcd888e47c".to_string(),
             ),
             approx_mb: 258,
         },
@@ -171,6 +237,8 @@ pub fn model_catalog() -> Vec<ModelSpec> {
             sha256: Some(
                 "12bf0fff8815d5f73a3c9b586bd8fee8e7b248c935de70dec367679873d0f29d".to_string(),
             ),
+            tokenizer_url: None,
+            tokenizer_sha256: None,
             approx_mb: 769,
         },
     ]
@@ -202,7 +270,7 @@ pub fn recommended_models(rec: &ProbeRecommendation) -> Vec<ModelSpec> {
 
 /// Inspect cache status for a single [`ModelSpec`] inside `dir`.
 pub fn model_status_in(spec: &ModelSpec, dir: &Path) -> ModelStatus {
-    let path = dir.join(&spec.filename);
+    let path = resolve_model_path(spec, dir);
     let meta = match fs::metadata(&path) {
         Ok(m) if m.is_file() => m,
         _ => {
@@ -302,25 +370,40 @@ pub fn verify_and_commit(
     })
 }
 
-/// Download `spec` into `dest_dir` via `curl`, verifying SHA-256 before committing.
-///
-/// If a valid copy is already installed at `dest_dir/<filename>`, it is returned
-/// without re-downloading.
-pub fn pull_model(spec: &ModelSpec, dest_dir: &Path) -> Result<ModelStatus, SidecarError> {
-    fs::create_dir_all(dest_dir).map_err(|e| {
-        SidecarError::LoadFailed(format!(
-            "failed to create models directory {}: {e}",
-            dest_dir.display()
-        ))
-    })?;
-
-    let existing = model_status_in(spec, dest_dir);
-    if matches!(existing, ModelStatus::Installed { .. }) {
-        return Ok(existing);
+fn curl_download_verified(
+    id: &str,
+    url: &str,
+    expected_sha256: Option<&str>,
+    final_path: &Path,
+) -> Result<(), SidecarError> {
+    if let Some(parent) = final_path.parent() {
+        fs::create_dir_all(parent).map_err(|e| {
+            SidecarError::LoadFailed(format!(
+                "failed to create directory {}: {e}",
+                parent.display()
+            ))
+        })?;
     }
 
-    let final_path = dest_dir.join(&spec.filename);
-    let part_path = dest_dir.join(format!("{}.part", spec.filename));
+    if final_path.is_file() {
+        if let Some(expected) = expected_sha256 {
+            if let Ok(actual) = sha256_file(final_path) {
+                if actual.eq_ignore_ascii_case(expected) {
+                    return Ok(());
+                }
+            }
+        } else {
+            return Ok(());
+        }
+    }
+
+    let part_path = final_path.with_extension(format!(
+        "{}.part",
+        final_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("bin")
+    ));
 
     let output = Command::new("curl")
         .arg("--fail")
@@ -329,7 +412,7 @@ pub fn pull_model(spec: &ModelSpec, dest_dir: &Path) -> Result<ModelStatus, Side
         .arg("--show-error")
         .arg("--output")
         .arg(&part_path)
-        .arg(&spec.url)
+        .arg(url)
         .output()
         .map_err(|e| SidecarError::LoadFailed(format!("failed to invoke curl: {e}")))?;
 
@@ -338,13 +421,94 @@ pub fn pull_model(spec: &ModelSpec, dest_dir: &Path) -> Result<ModelStatus, Side
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(SidecarError::LoadFailed(format!(
             "download failed for {} ({}): {}",
-            spec.id,
-            spec.url,
+            id,
+            url,
             stderr.trim()
         )));
     }
 
-    verify_and_commit(spec, &part_path, &final_path)
+    let actual_sha256 = sha256_file(&part_path)?;
+    if let Some(expected) = expected_sha256 {
+        if !actual_sha256.eq_ignore_ascii_case(expected) {
+            let _ = fs::remove_file(&part_path);
+            return Err(SidecarError::LoadFailed(format!(
+                "SHA-256 mismatch for {}: expected {}, got {}",
+                id,
+                expected.to_ascii_lowercase(),
+                actual_sha256
+            )));
+        }
+    }
+
+    fs::rename(&part_path, final_path).map_err(|e| {
+        let _ = fs::remove_file(&part_path);
+        SidecarError::LoadFailed(format!(
+            "failed to commit {} to {}: {e}",
+            part_path.display(),
+            final_path.display()
+        ))
+    })?;
+
+    Ok(())
+}
+
+/// Download `spec` (and its companion `tokenizer.json` if configured) into
+/// `dest_dir/<model_id>/` via `curl`, verifying SHA-256 before committing.
+///
+/// If a valid copy is already installed (nested or legacy flat layout), it is
+/// reused without re-downloading.
+pub fn pull_model(spec: &ModelSpec, dest_dir: &Path) -> Result<ModelStatus, SidecarError> {
+    let model_dir = model_subdir(dest_dir, &spec.id);
+    fs::create_dir_all(&model_dir).map_err(|e| {
+        SidecarError::LoadFailed(format!(
+            "failed to create models directory {}: {e}",
+            model_dir.display()
+        ))
+    })?;
+
+    let status = match model_status_in(spec, dest_dir) {
+        existing @ ModelStatus::Installed { .. } => existing,
+        _ => {
+            let final_path = model_dir.join(&spec.filename);
+            let part_path = model_dir.join(format!("{}.part", spec.filename));
+
+            let output = Command::new("curl")
+                .arg("--fail")
+                .arg("--location")
+                .arg("--silent")
+                .arg("--show-error")
+                .arg("--output")
+                .arg(&part_path)
+                .arg(&spec.url)
+                .output()
+                .map_err(|e| SidecarError::LoadFailed(format!("failed to invoke curl: {e}")))?;
+
+            if !output.status.success() {
+                let _ = fs::remove_file(&part_path);
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                return Err(SidecarError::LoadFailed(format!(
+                    "download failed for {} ({}): {}",
+                    spec.id,
+                    spec.url,
+                    stderr.trim()
+                )));
+            }
+
+            verify_and_commit(spec, &part_path, &final_path)?
+        }
+    };
+
+    if let Some(ref tok_url) = spec.tokenizer_url {
+        let tok_path = model_dir.join("tokenizer.json");
+        curl_download_verified(
+            &format!("{}/tokenizer.json", spec.id),
+            tok_url,
+            spec.tokenizer_sha256.as_deref(),
+            &tok_path,
+        )?;
+    }
+
+    Ok(status)
 }
 
 /// Download all models recommended by `rec` into `dest_dir`.
@@ -632,6 +796,8 @@ mod tests {
             url: "https://example.invalid/model.bin".to_string(),
             filename: "good.bin".to_string(),
             sha256: Some(valid_hash.clone()),
+            tokenizer_url: None,
+            tokenizer_sha256: None,
             approx_mb: 1,
         };
         let part_good = dir.join("good.bin.part");
