@@ -48,11 +48,7 @@ pub fn resolve_vault_dir(explicit: Option<&Path>) -> PathBuf {
             return PathBuf::from(env_p);
         }
     }
-    let home = std::env::var_os("USERPROFILE")
-        .or_else(|| std::env::var_os("HOME"))
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
-    home.join("PctxVault")
+    crate::paths::default_vault_dir()
 }
 
 pub fn resolve_project(vault_dir: &Path, workspace: &Path, explicit: Option<&str>) -> String {

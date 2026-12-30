@@ -36,10 +36,24 @@ fn file_stamp(path: &Path) -> Option<(u128, u64)> {
 pub struct DeentityStage;
 
 impl DeentityStage {
+    fn compile_from_toml(raw: &str) -> Vec<Regex> {
+        toml::from_str::<EntityRules>(raw)
+            .map(|r| {
+                r.patterns
+                    .into_iter()
+                    .filter_map(|p| Regex::new(&p.regex).ok())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     fn compiled_patterns(ctx: &Ctx) -> Vec<Regex> {
+        static DEFAULT_ENTITIES: OnceLock<Vec<Regex>> = OnceLock::new();
         let path = ctx.rules_dir.join("entities.toml");
         let Some((mtime, len)) = file_stamp(&path) else {
-            return Vec::new();
+            return DEFAULT_ENTITIES
+                .get_or_init(|| Self::compile_from_toml(crate::rules::DEFAULT_ENTITIES_TOML))
+                .clone();
         };
         let cache = ENTITY_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
         if let Ok(guard) = cache.lock() {
@@ -50,16 +64,11 @@ impl DeentityStage {
             }
         }
         let Ok(raw) = fs::read_to_string(&path) else {
-            return Vec::new();
+            return DEFAULT_ENTITIES
+                .get_or_init(|| Self::compile_from_toml(crate::rules::DEFAULT_ENTITIES_TOML))
+                .clone();
         };
-        let compiled: Vec<Regex> = toml::from_str::<EntityRules>(&raw)
-            .map(|r| {
-                r.patterns
-                    .into_iter()
-                    .filter_map(|p| Regex::new(&p.regex).ok())
-                    .collect()
-            })
-            .unwrap_or_default();
+        let compiled = Self::compile_from_toml(&raw);
         if let Ok(mut guard) = cache.lock() {
             guard.insert(path, (mtime, len, compiled.clone()));
         }

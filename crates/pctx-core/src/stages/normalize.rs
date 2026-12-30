@@ -33,9 +33,36 @@ fn file_stamp(path: &Path) -> Option<(u128, u64)> {
 pub struct NormalizeStage;
 
 impl NormalizeStage {
+    fn compile_from_toml(raw: &str) -> Option<Regex> {
+        let phrases = toml::from_str::<FillerRules>(raw)
+            .map(|r| r.filler_phrases)
+            .unwrap_or_default();
+        if phrases.is_empty() {
+            return None;
+        }
+        let mut alts: Vec<String> = phrases
+            .into_iter()
+            .filter(|p| !p.trim().is_empty())
+            .map(|p| regex::escape(&p))
+            .collect();
+        // Sort longest first so multi-word phrases match before shorter sub-phrases.
+        alts.sort_by_key(|a| std::cmp::Reverse(a.len()));
+        if alts.is_empty() {
+            None
+        } else {
+            let pat = format!(r"(?i)\b(?:{})\b", alts.join("|"));
+            Regex::new(&pat).ok()
+        }
+    }
+
     fn compiled_filler(ctx: &Ctx) -> Option<Regex> {
+        static DEFAULT_FILLER_RE: OnceLock<Option<Regex>> = OnceLock::new();
         let path = ctx.rules_dir.join("filler.toml");
-        let (mtime, len) = file_stamp(&path)?;
+        let Some((mtime, len)) = file_stamp(&path) else {
+            return DEFAULT_FILLER_RE
+                .get_or_init(|| Self::compile_from_toml(crate::rules::DEFAULT_FILLER_TOML))
+                .clone();
+        };
         let cache = FILLER_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
         if let Ok(guard) = cache.lock() {
             if let Some((c_mtime, c_len, c_re)) = guard.get(&path) {
@@ -44,27 +71,15 @@ impl NormalizeStage {
                 }
             }
         }
-        let raw = fs::read_to_string(&path).ok()?;
-        let phrases = toml::from_str::<FillerRules>(&raw)
-            .map(|r| r.filler_phrases)
-            .unwrap_or_default();
-        let re = if phrases.is_empty() {
-            None
-        } else {
-            let mut alts: Vec<String> = phrases
-                .into_iter()
-                .filter(|p| !p.trim().is_empty())
-                .map(|p| regex::escape(&p))
-                .collect();
-            // Sort longest first so multi-word phrases match before shorter sub-phrases.
-            alts.sort_by_key(|a| std::cmp::Reverse(a.len()));
-            if alts.is_empty() {
-                None
-            } else {
-                let pat = format!(r"(?i)\b(?:{})\b", alts.join("|"));
-                Regex::new(&pat).ok()
+        let raw = match fs::read_to_string(&path) {
+            Ok(s) => s,
+            Err(_) => {
+                return DEFAULT_FILLER_RE
+                    .get_or_init(|| Self::compile_from_toml(crate::rules::DEFAULT_FILLER_TOML))
+                    .clone();
             }
         };
+        let re = Self::compile_from_toml(&raw);
         if let Ok(mut guard) = cache.lock() {
             guard.insert(path, (mtime, len, re.clone()));
         }

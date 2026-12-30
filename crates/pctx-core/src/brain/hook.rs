@@ -1129,10 +1129,10 @@ pub fn record_session_telemetry(
     else {
         return Ok(());
     };
-    let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) else {
+    let Some(home) = crate::paths::try_home_dir() else {
         return Ok(());
     };
-    let log_path = PathBuf::from(home)
+    let log_path = home
         .join(".gemini")
         .join("antigravity")
         .join("brain")

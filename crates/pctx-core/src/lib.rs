@@ -3,6 +3,8 @@ pub mod compiler;
 pub mod context;
 pub mod core;
 pub mod mcp;
+pub mod paths;
+pub mod rules;
 pub mod stages;
 pub mod types;
 pub mod vault;

@@ -99,9 +99,7 @@ struct WsQuery {
 }
 
 fn recent_workspaces_path() -> Option<PathBuf> {
-    std::env::var_os("USERPROFILE")
-        .or_else(|| std::env::var_os("HOME"))
-        .map(|h| PathBuf::from(h).join(".pctx").join("recent_workspaces.json"))
+    crate::paths::try_home_dir().map(|h| h.join(".pctx").join("recent_workspaces.json"))
 }
 
 fn load_recent_workspaces() -> Vec<String> {
@@ -203,8 +201,7 @@ async fn get_workspaces(State(st): State<Arc<AppState>>) -> Json<serde_json::Val
         add_candidate(Path::new(&recent));
     }
 
-    if let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) {
-        let h = PathBuf::from(home);
+    if let Some(h) = crate::paths::try_home_dir() {
         for sub in [
             "Desktop",
             "Downloads",
@@ -362,8 +359,8 @@ async fn get_swarm(
     let (latest_seq, entries) = mem_sync(&ws, 0, None, 16384).unwrap_or((0, Vec::new()));
 
     let mut sessions = Vec::new();
-    if let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) {
-        let brain_dir = PathBuf::from(home)
+    if let Some(home) = crate::paths::try_home_dir() {
+        let brain_dir = home
             .join(".gemini")
             .join("antigravity")
             .join("brain");
@@ -596,9 +593,12 @@ async fn post_run(
 }
 
 async fn get_rules(State(st): State<Arc<AppState>>) -> Json<serde_json::Value> {
-    let profiles = fs::read_to_string(st.rules_dir.join("profiles.toml")).unwrap_or_default();
-    let filler = fs::read_to_string(st.rules_dir.join("filler.toml")).unwrap_or_default();
-    let entities = fs::read_to_string(st.rules_dir.join("entities.toml")).unwrap_or_default();
+    let profiles = fs::read_to_string(st.rules_dir.join("profiles.toml"))
+        .unwrap_or_else(|_| crate::rules::DEFAULT_PROFILES_TOML.to_string());
+    let filler = fs::read_to_string(st.rules_dir.join("filler.toml"))
+        .unwrap_or_else(|_| crate::rules::DEFAULT_FILLER_TOML.to_string());
+    let entities = fs::read_to_string(st.rules_dir.join("entities.toml"))
+        .unwrap_or_else(|_| crate::rules::DEFAULT_ENTITIES_TOML.to_string());
     Json(serde_json::json!({
         "profiles": profiles,
         "filler": filler,

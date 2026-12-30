@@ -27,16 +27,8 @@ pub struct SessionQuota {
 }
 
 fn default_brain_dir() -> PathBuf {
-    if let Ok(profile) = std::env::var("USERPROFILE") {
-        PathBuf::from(profile)
-            .join(".gemini")
-            .join("antigravity")
-            .join("brain")
-    } else if let Ok(home) = std::env::var("HOME") {
-        PathBuf::from(home)
-            .join(".gemini")
-            .join("antigravity")
-            .join("brain")
+    if let Some(home) = crate::paths::try_home_dir() {
+        home.join(".gemini").join("antigravity").join("brain")
     } else {
         PathBuf::from(".gemini").join("antigravity").join("brain")
     }

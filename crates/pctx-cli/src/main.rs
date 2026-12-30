@@ -187,7 +187,7 @@ fn main() {
     let cli = Cli::parse();
     let rules_dir = cli
         .rules
-        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("rules"));
+        .unwrap_or_else(pctx_core::paths::default_rules_dir);
 
     if let Command::Hook { sub } = cli.cmd {
         run_hook_command(sub);
@@ -405,13 +405,6 @@ fn main() {
     }
 }
 
-fn user_home() -> PathBuf {
-    std::env::var_os("USERPROFILE")
-        .or_else(|| std::env::var_os("HOME"))
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."))
-}
-
 fn merge_mcp_config(existing_raw: &str, bin_path: &Path, _rules_path: &Path) -> String {
     let mut root: Value = if existing_raw.trim().is_empty() {
         json!({})
@@ -521,10 +514,10 @@ fn merge_hooks_config(existing_raw: &str, bin_path: &Path) -> String {
 }
 
 fn run_setup(rules_dir: &Path, auto_rule: bool) {
-    let home = user_home();
+    let home = pctx_core::paths::home_dir();
     let agy_cfg = home.join(".gemini").join("config");
-    let bin_dir = home.join(".gemini").join("bin");
-    let rules_dst = home.join(".pctx").join("rules");
+    let bin_dir = pctx_core::paths::bin_dir();
+    let rules_dst = pctx_core::paths::default_rules_dir();
     fs::create_dir_all(&bin_dir).expect("create ~/.gemini/bin");
     fs::create_dir_all(&rules_dst).expect("create ~/.pctx/rules");
 
@@ -552,6 +545,16 @@ fn run_setup(rules_dir: &Path, auto_rule: bool) {
                     }
                 }
             }
+        }
+    }
+    for (name, content) in [
+        ("profiles.toml", pctx_core::rules::DEFAULT_PROFILES_TOML),
+        ("filler.toml", pctx_core::rules::DEFAULT_FILLER_TOML),
+        ("entities.toml", pctx_core::rules::DEFAULT_ENTITIES_TOML),
+    ] {
+        let dst = rules_dst.join(name);
+        if !dst.is_file() {
+            let _ = fs::write(&dst, content);
         }
     }
 

@@ -51,9 +51,8 @@ pub struct PreparedPackage {
 
 pub fn load_profile(rules_dir: &Path) -> ProfileConfig {
     let path = rules_dir.join("profiles.toml");
-    let Ok(raw) = fs::read_to_string(path) else {
-        return ProfileConfig::default();
-    };
+    let raw = fs::read_to_string(path)
+        .unwrap_or_else(|_| crate::rules::DEFAULT_PROFILES_TOML.to_string());
     toml::from_str::<ProfileConfig>(&raw).unwrap_or_default()
 }
 
