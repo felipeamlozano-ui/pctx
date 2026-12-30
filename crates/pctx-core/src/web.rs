@@ -253,6 +253,7 @@ fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/control/kill-switch", post(post_kill_switch))
         .route("/api/sidecar/models", get(get_sidecar_models))
         .route("/api/sidecar/probe", get(get_sidecar_probe))
+        .route("/api/sidecar/pull", post(post_sidecar_pull))
         .route("/api/sidecar/unload", post(post_sidecar_unload))
         .route("/ws/telemetry", get(ws_telemetry))
         .route("/api/handoff", post(post_handoff))
@@ -1249,6 +1250,53 @@ async fn ws_telemetry(
     ws_upgrade.on_upgrade(move |socket| handle_ws_telemetry(socket, st, ws_path))
 }
 
+#[derive(Deserialize)]
+struct PullSidecarRequest {
+    model_id: String,
+}
+
+async fn post_sidecar_pull(
+    Json(req): Json<PullSidecarRequest>,
+) -> (StatusCode, Json<serde_json::Value>) {
+    let model_id = req.model_id.trim().to_string();
+    let Some(spec) = pctx_sidecar::models::find_model_spec(&model_id) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": format!("unknown model '{model_id}'"),
+            })),
+        );
+    };
+    let dir = pctx_sidecar::models::models_dir();
+    let res =
+        tokio::task::spawn_blocking(move || pctx_sidecar::models::pull_model(&spec, &dir)).await;
+    match res {
+        Ok(Ok(status)) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "ok": true,
+                "model": status,
+                "runtime": pctx_sidecar::global_runtime().status(),
+            })),
+        ),
+        Ok(Err(e)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": e.to_string(),
+            })),
+        ),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": e.to_string(),
+            })),
+        ),
+    }
+}
+
 async fn handle_ws_telemetry(mut socket: WebSocket, st: Arc<AppState>, ws_path: PathBuf) {
     let initial = build_telemetry_payload(&st, &ws_path);
     if socket
@@ -1259,27 +1307,47 @@ async fn handle_ws_telemetry(mut socket: WebSocket, st: Arc<AppState>, ws_path: 
         return;
     }
 
-    while let Some(Ok(msg)) = socket.recv().await {
-        match msg {
-            Message::Text(txt) => {
-                if txt.contains("refresh") {
-                    let payload = build_telemetry_payload(&st, &ws_path);
-                    if socket
-                        .send(Message::Text(payload.to_string().into()))
-                        .await
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
-            }
-            Message::Ping(bytes) => {
-                if socket.send(Message::Pong(bytes)).await.is_err() {
+    let mut ticker = tokio::time::interval(std::time::Duration::from_secs(3));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    ticker.tick().await; // skip immediate first tick
+
+    loop {
+        tokio::select! {
+            _ = ticker.tick() => {
+                let current_ws = st.workspace.read().map(|g| g.clone()).unwrap_or_else(|_| ws_path.clone());
+                let payload = build_telemetry_payload(&st, &current_ws);
+                if socket
+                    .send(Message::Text(payload.to_string().into()))
+                    .await
+                    .is_err()
+                {
                     break;
                 }
             }
-            Message::Close(_) => break,
-            _ => {}
+            incoming = socket.recv() => {
+                match incoming {
+                    Some(Ok(Message::Text(txt))) => {
+                        if txt.contains("refresh") {
+                            let current_ws = st.workspace.read().map(|g| g.clone()).unwrap_or_else(|_| ws_path.clone());
+                            let payload = build_telemetry_payload(&st, &current_ws);
+                            if socket
+                                .send(Message::Text(payload.to_string().into()))
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    }
+                    Some(Ok(Message::Ping(bytes))) => {
+                        if socket.send(Message::Pong(bytes)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                    _ => {}
+                }
+            }
         }
     }
 }
