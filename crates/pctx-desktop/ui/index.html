@@ -12,10 +12,10 @@
     <aside class="sidebar">
       <div class="brand">
         <div class="brand-mark" aria-hidden="true">
-          <svg viewBox="0 0 32 32" width="24" height="24">
-            <rect width="32" height="32" rx="8" fill="#0f172a" stroke="#22d3ee" stroke-opacity="0.4" />
-            <polygon points="16,5 27,16 16,27 5,16" fill="none" stroke="#22d3ee" stroke-width="2.4" />
-            <polygon points="16,10 22,16 16,22 10,16" fill="#6366f1" />
+          <svg viewBox="0 0 32 32" width="22" height="22">
+            <rect width="32" height="32" rx="8" fill="#111827" stroke="#06B6D4" stroke-opacity="0.45" />
+            <polygon points="16,5 27,16 16,27 5,16" fill="none" stroke="#06B6D4" stroke-width="2.4" />
+            <polygon points="16,10 22,16 16,22 10,16" fill="#10B981" />
           </svg>
         </div>
         <div class="brand-text">
@@ -25,23 +25,23 @@
       </div>
 
       <nav class="nav" aria-label="Principal">
-        <button class="nav-item active" data-view="dashboard">
-          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8">
+        <button class="nav-item active" data-view="dashboard" type="button">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8">
             <path d="M3 13h8V3H3zM13 21h8v-6h-8zM13 3v8h8V3zM3 21h8v-4H3z" />
           </svg>
-          <span>Dashboard &amp; Saúde N*</span>
+          <span>Dashboard &amp; Saúde</span>
         </button>
 
-        <button class="nav-item" data-view="workspaces">
-          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8">
+        <button class="nav-item" data-view="workspaces" type="button">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8">
             <path d="M12 2 4 5v6c0 5.5 3.4 9.7 8 11 4.6-1.3 8-5.5 8-11V5l-8-3z" />
             <path d="M9 12l2 2 4-4" />
           </svg>
-          <span>Workspaces &amp; ACL</span>
+          <span>Presets &amp; ACL</span>
         </button>
 
-        <button class="nav-item" data-view="swarm">
-          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8">
+        <button class="nav-item" data-view="swarm" type="button">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8">
             <circle cx="12" cy="5" r="2.5" />
             <circle cx="5" cy="18" r="2.5" />
             <circle cx="19" cy="18" r="2.5" />
@@ -50,16 +50,16 @@
           <span>Sessões Swarm</span>
         </button>
 
-        <button class="nav-item" data-view="browser">
-          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8">
+        <button class="nav-item" data-view="browser" type="button">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8">
             <rect x="3" y="4" width="18" height="16" rx="2" />
             <path d="M3 9h18M7 6.5h.01M10 6.5h.01" />
           </svg>
           <span>Receitas de Browser</span>
         </button>
 
-        <button class="nav-item" data-view="models">
-          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8">
+        <button class="nav-item" data-view="models" type="button">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8">
             <rect x="4" y="4" width="16" height="16" rx="2" />
             <rect x="9" y="9" width="6" height="6" />
             <path d="M9 1v3M15 1v3M9 20v3M15 20v3M1 9h3M1 15h3M20 9h3M20 15h3" />
@@ -69,16 +69,16 @@
       </nav>
 
       <div class="sidebar-footer">
-        <div class="status-row">
+        <div class="status-pill" id="conn-pill">
           <span class="dot dot-amber" id="conn-dot"></span>
           <div class="status-meta">
-            <span id="conn-label">Offline · Demo Mode</span>
+            <span id="conn-label">Reconectando...</span>
             <span class="mono muted" id="conn-url">127.0.0.1:4200</span>
           </div>
         </div>
         <button class="btn-kill" id="btn-kill-switch" type="button">
           <span class="kill-indicator"></span>
-          <span id="kill-label">Pause / Kill-Switch</span>
+          <span id="kill-label">Pausar Guards</span>
         </button>
       </div>
     </aside>
@@ -86,27 +86,43 @@
     <!-- Main Workspace -->
     <div class="main-area">
       <header class="topbar">
-        <div>
-          <h1 id="view-title">Dashboard &amp; Saúde N*</h1>
-          <p class="subtitle" id="view-subtitle">Telemetria em tempo real, previsão Holt-Winters N* e controle de presets.</p>
+        <div class="topbar-title">
+          <h1 id="view-title">Dashboard &amp; Saúde</h1>
+          <p class="subtitle" id="view-subtitle">Telemetria em tempo real, presets e saúde da sessão.</p>
         </div>
-        <div class="topbar-actions">
-          <span class="pill pill-info" id="active-preset-pill">Preset: Economy</span>
-          <span class="pill pill-ok" id="health-pill">N* 78% · Healthy</span>
-          <button class="btn btn-secondary btn-sm" id="btn-reconnect" type="button">Reconectar</button>
+
+        <div class="topbar-controls">
+          <div class="ws-selector">
+            <label class="sr-only" for="workspace-select">Workspace ativo</label>
+            <select id="workspace-select" title="Workspace ativo">
+              <option value="">Carregando workspaces...</option>
+            </select>
+            <button class="btn btn-secondary btn-sm" id="btn-add-workspace" type="button">Adicionar pasta...</button>
+          </div>
+          <span class="pill pill-info" id="active-preset-pill">Preset: —</span>
+          <span class="pill pill-muted" id="health-pill">N* —</span>
         </div>
       </header>
 
+      <!-- Offline banner (only shown when daemon is unreachable) -->
+      <div class="offline-banner hidden" id="offline-banner" role="alert">
+        <div>
+          <strong>Daemon offline</strong>
+          <span> — Não foi possível conectar em <code>http://127.0.0.1:4200</code>. Nenhum dado fictício está sendo exibido.</span>
+        </div>
+        <button class="btn btn-primary btn-sm" id="btn-start-daemon" type="button">Iniciar Daemon</button>
+      </div>
+
       <main class="content">
-        <!-- VIEW 1: Dashboard & Saúde N* -->
+        <!-- VIEW 1: Dashboard & Saúde -->
         <section class="view active" id="view-dashboard">
-          <div class="card preset-card">
+          <div class="card">
             <div class="card-head">
               <div>
                 <h2>Política Ativa (Preset)</h2>
-                <p class="muted">Ajusta automaticamente budgets de contexto, guards e isolamento.</p>
+                <p class="muted">Atualiza <code>.pctx/policy.toml</code> no workspace selecionado.</p>
               </div>
-              <button class="btn btn-primary" id="btn-compile-handoff" type="button">Compile Handoff</button>
+              <button class="btn btn-primary btn-sm" id="btn-compile-handoff" type="button">Compile Handoff</button>
             </div>
             <div class="preset-grid" id="preset-selector">
               <button class="preset-btn" data-preset="observe" type="button">
@@ -117,7 +133,7 @@
                 <strong>Balanced</strong>
                 <span>Log fold + proteção de segredos</span>
               </button>
-              <button class="preset-btn active" data-preset="economy" type="button">
+              <button class="preset-btn" data-preset="economy" type="button">
                 <strong>Economy</strong>
                 <span>AST outline, guards e isolamento</span>
               </button>
@@ -130,70 +146,64 @@
 
           <div class="kpi-grid">
             <div class="card kpi-card">
-              <span class="kpi-label">Cache Hit</span>
-              <div class="kpi-value" id="kpi-cache-hit">84.2%</div>
-              <span class="kpi-delta positive" id="kpi-cache-delta">+6.4% vs. última sessão</span>
+              <span class="kpi-label">Economia Líquida</span>
+              <div class="kpi-value accent-emerald" id="kpi-savings-pct">—</div>
+              <span class="kpi-sub" id="kpi-runs-count">Aguardando daemon</span>
             </div>
             <div class="card kpi-card">
-              <span class="kpi-label">Tokens Economizados</span>
-              <div class="kpi-value" id="kpi-tokens-saved">142.8k</div>
-              <span class="kpi-delta positive" id="kpi-savings-pct">61% redução líquida</span>
+              <span class="kpi-label">Dados Economizados</span>
+              <div class="kpi-value" id="kpi-bytes-saved">—</div>
+              <span class="kpi-sub" id="kpi-bytes-detail">—</span>
             </div>
             <div class="card kpi-card">
               <span class="kpi-label">Saúde N* Atual</span>
-              <div class="kpi-value accent-cyan" id="kpi-nstar">78%</div>
-              <span class="kpi-delta" id="kpi-nstar-eta">Projeção 55% em ~18 min</span>
+              <div class="kpi-value accent-cyan" id="kpi-nstar">—</div>
+              <span class="kpi-sub" id="kpi-nstar-label">—</span>
             </div>
             <div class="card kpi-card">
               <span class="kpi-label">Guards Ativos</span>
-              <div class="kpi-value" id="kpi-guards-active">5 / 5</div>
-              <span class="kpi-delta muted" id="kpi-guards-state">Todos operacionais</span>
+              <div class="kpi-value" id="kpi-guards-active">—</div>
+              <span class="kpi-sub" id="kpi-guards-state">—</span>
             </div>
           </div>
 
           <div class="grid-2-1">
-            <div class="card chart-card">
+            <div class="card">
               <div class="card-head">
                 <div>
-                  <h2>Previsão Holt-Winters N*</h2>
-                  <p class="muted">Janela histórica de eficiência de contexto + projeção de degradação.</p>
-                </div>
-                <div class="legend">
-                  <span><i class="leg-dot leg-cyan"></i> N* observado</span>
-                  <span><i class="leg-dot leg-indigo"></i> Suavizado / Forecast</span>
-                  <span><i class="leg-dot leg-amber"></i> Limiar Handoff (55%)</span>
+                  <h2>Saúde da Sessão</h2>
+                  <p class="muted">Métricas reais reportadas por <code>GET /api/telemetry</code>.</p>
                 </div>
               </div>
-              <div class="canvas-wrap">
-                <canvas id="nstar-canvas" height="260"></canvas>
-                <div class="chart-tooltip hidden" id="nstar-tooltip"></div>
+              <div class="detail-grid" id="telemetry-details">
+                <div class="empty-state">Conecte-se ao daemon para visualizar a telemetria real do workspace.</div>
               </div>
             </div>
 
             <div class="card">
               <div class="card-head">
                 <div>
-                  <h2>Economia por Camada</h2>
-                  <p class="muted">Últimas 24h de execução</p>
+                  <h2>Resumo de Política</h2>
+                  <p class="muted">Budgets e isolamento ativos</p>
                 </div>
               </div>
-              <div class="layer-list" id="layer-breakdown"></div>
+              <div class="kv-list" id="policy-summary-list"></div>
             </div>
           </div>
         </section>
 
-        <!-- VIEW 2: Workspaces & ACL -->
+        <!-- VIEW 2: Presets & ACL -->
         <section class="view" id="view-workspaces">
           <div class="grid-2">
             <div class="card">
               <div class="card-head">
                 <div>
                   <h2>Controle de Acesso (ACL)</h2>
-                  <p class="muted">Caminhos aplicados ao sandbox do workspace.</p>
+                  <p class="muted">Caminhos aplicados ao sandbox do workspace ativo.</p>
                 </div>
               </div>
 
-              <div class="acl-group" data-acl="allowed_roots">
+              <div class="acl-group">
                 <label><code>allowed_roots</code></label>
                 <div class="chip-list" id="acl-allowed_roots"></div>
                 <div class="inline-form">
@@ -202,7 +212,7 @@
                 </div>
               </div>
 
-              <div class="acl-group" data-acl="readonly_paths">
+              <div class="acl-group">
                 <label><code>readonly_paths</code></label>
                 <div class="chip-list" id="acl-readonly_paths"></div>
                 <div class="inline-form">
@@ -211,11 +221,11 @@
                 </div>
               </div>
 
-              <div class="acl-group" data-acl="denied_paths">
+              <div class="acl-group">
                 <label><code>denied_paths</code></label>
                 <div class="chip-list" id="acl-denied_paths"></div>
                 <div class="inline-form">
-                  <input type="text" placeholder="Ex.: .env, secrets/**, *.pem" data-acl-input="denied_paths" />
+                  <input type="text" placeholder="Ex.: .env, *.pem, secrets/**" data-acl-input="denied_paths" />
                   <button class="btn btn-secondary btn-sm" data-acl-add="denied_paths" type="button">Adicionar</button>
                 </div>
               </div>
@@ -227,7 +237,7 @@
                   <h2>Guards &amp; Isolamento</h2>
                   <p class="muted">Persistidos em <code>.pctx/policy.toml</code> via escrita atômica.</p>
                 </div>
-                <button class="btn btn-primary" id="btn-save-policy" type="button">Salvar policy.toml</button>
+                <button class="btn btn-primary btn-sm" id="btn-save-policy" type="button">Salvar policy.toml</button>
               </div>
 
               <div class="toggle-list" id="policy-toggles"></div>
@@ -257,7 +267,7 @@
             <div class="card-head">
               <div>
                 <h2>Preview: <code>.pctx/policy.toml</code></h2>
-                <p class="muted">Saída canônica que será gravada atomicamente via arquivo temporário + rename.</p>
+                <p class="muted">Conteúdo canônico que será gravado atomicamente no workspace selecionado.</p>
               </div>
               <span class="pill pill-info" id="policy-dirty-pill">Sincronizado</span>
             </div>
@@ -267,36 +277,24 @@
 
         <!-- VIEW 3: Sessões Swarm -->
         <section class="view" id="view-swarm">
-          <div class="grid-2-1">
-            <div class="card">
-              <div class="card-head">
-                <div>
-                  <h2>DAG de Orquestração (<code>orchestrator.md</code>)</h2>
-                  <p class="muted">Clique em um nó para inspecionar o slice de contexto e orçamento de tokens.</p>
-                </div>
-                <span class="pill pill-ok" id="swarm-status-pill">4 ativos · 2 concluídos</span>
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <h2>Sessões Ativas (<code>GET /api/swarm/sessions</code>)</h2>
+                <p class="muted">Sessões persistidas no Blackboard local (<code>memory.redb</code>).</p>
               </div>
-              <div class="dag-container">
-                <svg id="swarm-dag" viewBox="0 0 760 280" width="100%" height="260" role="img" aria-label="DAG do Swarm"></svg>
-              </div>
+              <span class="pill pill-muted" id="swarm-count-pill">0 sessões</span>
             </div>
-
-            <div class="card">
-              <div class="card-head">
-                <div>
-                  <h2>Slice Token Inspector</h2>
-                  <p class="muted" id="inspector-subtitle">Selecione um agente no DAG</p>
-                </div>
-              </div>
-              <div id="slice-inspector"></div>
+            <div class="table-wrap" id="swarm-sessions-wrap">
+              <div class="empty-state">Nenhuma sessão Swarm ativa neste workspace.</div>
             </div>
           </div>
 
           <div class="card">
             <div class="card-head">
               <div>
-                <h2>Blackboard (<code>redb</code>)</h2>
-                <p class="muted">Entradas persistentes compartilhadas entre slices do swarm.</p>
+                <h2>Blackboard (<code>GET /api/swarm/blackboard</code>)</h2>
+                <p class="muted">Entradas compartilhadas entre agentes.</p>
               </div>
               <input class="search-input" type="search" id="blackboard-filter" placeholder="Filtrar chave, agente ou namespace..." />
             </div>
@@ -307,12 +305,12 @@
                     <th>Chave</th>
                     <th>Agente</th>
                     <th>Namespace</th>
-                    <th>Tokens</th>
-                    <th>Atualizado</th>
-                    <th>TTL</th>
+                    <th>Valor</th>
                   </tr>
                 </thead>
-                <tbody id="blackboard-tbody"></tbody>
+                <tbody id="blackboard-tbody">
+                  <tr><td colspan="4" class="empty-cell">Nenhuma entrada no blackboard.</td></tr>
+                </tbody>
               </table>
             </div>
           </div>
@@ -323,8 +321,8 @@
           <div class="card">
             <div class="card-head">
               <div>
-                <h2>Receitas de Browser (<code>browser_recipes</code>)</h2>
-                <p class="muted">Playbooks persistidos com auto-healing de seletores e economia acumulada de tokens.</p>
+                <h2>Receitas de Browser (<code>GET /api/browser/recipes</code>)</h2>
+                <p class="muted">Playbooks salvos com taxa de sucesso e economia real.</p>
               </div>
               <input class="search-input" type="search" id="recipe-filter" placeholder="Buscar receita ou URL..." />
             </div>
@@ -333,15 +331,15 @@
                 <thead>
                   <tr>
                     <th>Receita</th>
-                    <th>Padrão de URL</th>
-                    <th>Taxa de Sucesso</th>
-                    <th>Execuções</th>
-                    <th>Tokens Economizados</th>
-                    <th>Último Uso</th>
+                    <th>URL</th>
+                    <th>Sucessos</th>
+                    <th>Falhas</th>
                     <th class="text-right">Ações</th>
                   </tr>
                 </thead>
-                <tbody id="recipes-tbody"></tbody>
+                <tbody id="recipes-tbody">
+                  <tr><td colspan="5" class="empty-cell">Nenhuma receita salva neste workspace.</td></tr>
+                </tbody>
               </table>
             </div>
           </div>
@@ -352,12 +350,12 @@
           <div class="card">
             <div class="card-head">
               <div>
-                <h2>Hardware Profile (<code>pctx probe</code>)</h2>
-                <p class="muted" id="probe-summary">Carregando diagnóstico de hardware...</p>
+                <h2>Hardware Profile (<code>GET /api/sidecar/probe</code>)</h2>
+                <p class="muted" id="probe-summary">Aguardando diagnóstico do daemon...</p>
               </div>
               <div class="btn-group">
-                <button class="btn btn-secondary" id="btn-reprobe" type="button">Re-probe</button>
-                <button class="btn btn-danger-outline" id="btn-unload-all" type="button">Unload Idle RAM</button>
+                <button class="btn btn-secondary btn-sm" id="btn-reprobe" type="button">Atualizar</button>
+                <button class="btn btn-danger-outline btn-sm" id="btn-unload-all" type="button">Unload RAM</button>
               </div>
             </div>
             <div class="probe-grid" id="probe-metrics"></div>
@@ -366,8 +364,8 @@
           <div class="card">
             <div class="card-head">
               <div>
-                <h2>Micro-Modelos Recomendados</h2>
-                <p class="muted">Verificação de integridade SHA-256 e controle de residência em RAM/VRAM.</p>
+                <h2>Catálogo de Micro-Modelos (<code>GET /api/sidecar/models</code>)</h2>
+                <p class="muted" id="runtime-summary">Verificação SHA-256 e estado real do runtime.</p>
               </div>
             </div>
             <div class="table-wrap">
@@ -375,14 +373,15 @@
                 <thead>
                   <tr>
                     <th>Modelo</th>
-                    <th>Camada</th>
-                    <th>SHA-256</th>
-                    <th>Memória</th>
                     <th>Estado</th>
-                    <th class="text-right">Controle</th>
+                    <th>Tamanho</th>
+                    <th>SHA-256</th>
+                    <th class="text-right">Ação</th>
                   </tr>
                 </thead>
-                <tbody id="models-tbody"></tbody>
+                <tbody id="models-tbody">
+                  <tr><td colspan="5" class="empty-cell">Aguardando dados do sidecar...</td></tr>
+                </tbody>
               </table>
             </div>
           </div>
@@ -391,7 +390,23 @@
     </div>
   </div>
 
-  <!-- Toast Stack -->
+  <!-- Add workspace modal -->
+  <div class="modal-backdrop hidden" id="ws-modal">
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="ws-modal-title">
+      <div class="modal-head">
+        <h3 id="ws-modal-title">Adicionar Workspace</h3>
+        <button class="icon-btn" id="ws-modal-close" type="button" aria-label="Fechar">&times;</button>
+      </div>
+      <p class="muted">Informe o caminho absoluto da pasta do repositório para registrar e selecionar no daemon.</p>
+      <input type="text" id="ws-modal-input" placeholder="Ex.: C:\Users\Lan House\source\meu-projeto" />
+      <div class="modal-actions">
+        <button class="btn btn-secondary btn-sm" id="ws-modal-cancel" type="button">Cancelar</button>
+        <button class="btn btn-primary btn-sm" id="ws-modal-confirm" type="button">Adicionar e Selecionar</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast Stack (max 2 simultaneous, bottom-right, auto-dismiss 3s) -->
   <div class="toast-container" id="toast-container" aria-live="polite"></div>
 
   <script src="app.js"></script>

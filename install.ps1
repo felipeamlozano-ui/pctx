@@ -60,5 +60,33 @@ if ($AutoRule) { $SetupArgs += "--auto-rule" }
 & $Dest @SetupArgs
 if ($LASTEXITCODE -ne 0) { throw "Falha no pctx setup" }
 
+# Instala o app desktop (pctx-desktop.exe) e cria atalhos no Menu Iniciar e Area de Trabalho
+$DesktopSrc = Join-Path $Root "crates\pctx-desktop\src-tauri\target\release\pctx-desktop.exe"
+$DesktopDest = Join-Path $BinDir "pctx-desktop.exe"
+if (Test-Path $DesktopSrc) {
+    try {
+        Copy-Item -Force $DesktopSrc $DesktopDest -ErrorAction Stop
+    } catch {
+        $DeskBak = "$DesktopDest.old"
+        if (Test-Path $DeskBak) { Remove-Item $DeskBak -Force -ErrorAction SilentlyContinue }
+        Rename-Item $DesktopDest $DeskBak -Force
+        Copy-Item -Force $DesktopSrc $DesktopDest
+    }
+    Write-Host "[pctx v4] Control Center instalado em $DesktopDest" -ForegroundColor Green
+
+    $WshShell = New-Object -ComObject WScript.Shell
+    $DesktopLnk = Join-Path ([Environment]::GetFolderPath("Desktop")) "pctx Control Center.lnk"
+    $StartMenuDir = [Environment]::GetFolderPath("StartMenu")
+    $StartMenuLnk = Join-Path (Join-Path $StartMenuDir "Programs") "pctx Control Center.lnk"
+    foreach ($LnkPath in @($DesktopLnk, $StartMenuLnk)) {
+        $Shortcut = $WshShell.CreateShortcut($LnkPath)
+        $Shortcut.TargetPath = $DesktopDest
+        $Shortcut.WorkingDirectory = $BinDir
+        $Shortcut.Description = "pctx v4 Control Center"
+        $Shortcut.Save()
+        Write-Host "[pctx v4] Atalho criado: $LnkPath" -ForegroundColor Green
+    }
+}
+
 Write-Host "[pctx v4] Daemon token: $(Join-Path $env:USERPROFILE '.pctx\daemon.token')" -ForegroundColor Cyan
 Write-Host "[pctx v4] Pronto! Verifique com: $Dest policy status | $Dest probe" -ForegroundColor Green
