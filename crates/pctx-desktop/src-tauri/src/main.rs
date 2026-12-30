@@ -3,6 +3,7 @@
 use std::env;
 use std::fs;
 use std::path::PathBuf;
+use std::process::{Child, Command};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -15,12 +16,18 @@ use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
 
 const DAEMON_BASE_URL: &str = "http://127.0.0.1:4200";
 const DAEMON_WS_URL: &str = "ws://127.0.0.1:4200/ws/telemetry";
+const DAEMON_PORT: &str = "4200";
 const TOKEN_HEADER: &str = "X-Pctx-Token";
+const APP_ORIGIN: &str = "tauri://localhost";
+
+#[cfg(target_os = "windows")]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 struct AppState {
     http: Client,
     tray: Mutex<Option<TrayHandles>>,
     paused: Mutex<bool>,
+    daemon_child: Mutex<Option<Child>>,
 }
 
 struct TrayHandles {
@@ -38,23 +45,29 @@ struct DaemonConfig {
     paused: bool,
 }
 
-fn daemon_token_path() -> PathBuf {
+fn home_dir() -> PathBuf {
     #[cfg(windows)]
-    let home = env::var_os("USERPROFILE")
-        .or_else(|| env::var_os("HOME"))
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
+    {
+        env::var_os("USERPROFILE")
+            .or_else(|| env::var_os("HOME"))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."))
+    }
     #[cfg(not(windows))]
-    let home = env::var_os("HOME")
-        .or_else(|| env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
-    home.join(".pctx").join("daemon.token")
+    {
+        env::var_os("HOME")
+            .or_else(|| env::var_os("USERPROFILE"))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."))
+    }
+}
+
+fn daemon_token_path() -> PathBuf {
+    home_dir().join(".pctx").join("daemon.token")
 }
 
 fn read_daemon_token() -> Option<String> {
-    let path = daemon_token_path();
-    let raw = fs::read_to_string(path).ok()?;
+    let raw = fs::read_to_string(daemon_token_path()).ok()?;
     let trimmed = raw.trim().to_string();
     if trimmed.is_empty() {
         None
@@ -63,9 +76,88 @@ fn read_daemon_token() -> Option<String> {
     }
 }
 
+fn locate_pctx_binary() -> Option<PathBuf> {
+    let bin_name = if cfg!(windows) { "pctx.exe" } else { "pctx" };
+
+    // 1. %USERPROFILE%\.gemini\bin\pctx.exe
+    let installed = home_dir().join(".gemini").join("bin").join(bin_name);
+    if installed.is_file() {
+        return Some(installed);
+    }
+
+    // 2. Sibling binary next to pctx-desktop.exe
+    if let Ok(exe) = env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let sibling = dir.join(bin_name);
+            if sibling.is_file() {
+                return Some(sibling);
+            }
+        }
+    }
+
+    // 3. Fallback to PATH
+    Some(PathBuf::from(bin_name))
+}
+
+fn spawn_daemon_process() -> Option<Child> {
+    let bin = locate_pctx_binary()?;
+    let mut cmd = Command::new(bin);
+    cmd.args(["daemon", "--port", DAEMON_PORT]);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()
+}
+
+async fn is_daemon_healthy(client: &Client) -> bool {
+    client
+        .get(format!("{DAEMON_BASE_URL}/api/health"))
+        .timeout(Duration::from_millis(800))
+        .send()
+        .await
+        .map(|r| r.status().is_success())
+        .unwrap_or(false)
+}
+
+async fn ensure_daemon_running(app: &AppHandle) -> bool {
+    let state = app.state::<AppState>();
+    if is_daemon_healthy(&state.http).await {
+        return true;
+    }
+
+    if let Some(child) = spawn_daemon_process() {
+        if let Ok(mut guard) = state.daemon_child.lock() {
+            *guard = Some(child);
+        }
+    }
+
+    for _ in 0..20 {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        if is_daemon_healthy(&state.http).await {
+            return true;
+        }
+    }
+    false
+}
+
+fn kill_managed_daemon(state: &AppState) {
+    if let Ok(mut guard) = state.daemon_child.lock() {
+        if let Some(mut child) = guard.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
 fn build_request(client: &Client, method: Method, path: &str) -> RequestBuilder {
-    let url = format!("{}{}", DAEMON_BASE_URL, path);
-    let mut req = client.request(method, url);
+    let url = format!("{DAEMON_BASE_URL}{path}");
+    let mut req = client.request(method, url).header("Origin", APP_ORIGIN);
     if let Some(token) = read_daemon_token() {
         req = req.header(TOKEN_HEADER, token);
     }
@@ -86,16 +178,16 @@ async fn daemon_json(
     let resp = req
         .send()
         .await
-        .map_err(|err| format!("daemon unavailable ({}): {}", path, err))?;
+        .map_err(|err| format!("daemon unavailable ({path}): {err}"))?;
 
     let status = resp.status();
     let text = resp
         .text()
         .await
-        .map_err(|err| format!("failed to read daemon response: {}", err))?;
+        .map_err(|err| format!("failed to read daemon response: {err}"))?;
 
     if !status.is_success() {
-        return Err(format!("daemon returned HTTP {}: {}", status, text));
+        return Err(format!("daemon returned HTTP {status}: {text}"));
     }
 
     if text.trim().is_empty() {
@@ -103,7 +195,7 @@ async fn daemon_json(
     }
 
     serde_json::from_str::<Value>(&text)
-        .map_err(|err| format!("invalid JSON from daemon ({}): {}", path, err))
+        .map_err(|err| format!("invalid JSON from daemon ({path}): {err}"))
 }
 
 fn show_main_window(app: &AppHandle) {
@@ -121,9 +213,9 @@ fn apply_pause_label(state: &State<AppState>, paused: bool) {
     if let Ok(tray_guard) = state.tray.lock() {
         if let Some(handles) = tray_guard.as_ref() {
             let label = if paused {
-                "Resume Guards (Kill-Switch ON)"
+                "Retomar Guards (Kill-Switch ON)"
             } else {
-                "Pause / Kill-Switch"
+                "Pausar / Kill-Switch"
             };
             let _ = handles.pause_item.set_text(label);
         }
@@ -146,8 +238,39 @@ fn get_daemon_config(state: State<'_, AppState>) -> DaemonConfig {
 }
 
 #[tauri::command]
+async fn start_daemon(app: AppHandle) -> Result<bool, String> {
+    Ok(ensure_daemon_running(&app).await)
+}
+
+#[tauri::command]
+async fn restart_daemon(app: AppHandle) -> Result<bool, String> {
+    {
+        let state = app.state::<AppState>();
+        kill_managed_daemon(&state);
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    Ok(ensure_daemon_running(&app).await)
+}
+
+#[tauri::command]
 async fn daemon_health(state: State<'_, AppState>) -> Result<Value, String> {
     daemon_json(&state.http, Method::GET, "/api/health", None).await
+}
+
+#[tauri::command]
+async fn get_workspaces(state: State<'_, AppState>) -> Result<Value, String> {
+    daemon_json(&state.http, Method::GET, "/api/workspaces", None).await
+}
+
+#[tauri::command]
+async fn select_workspace(state: State<'_, AppState>, path: String) -> Result<Value, String> {
+    daemon_json(
+        &state.http,
+        Method::POST,
+        "/api/workspaces/select",
+        Some(json!({ "path": path })),
+    )
+    .await
 }
 
 #[tauri::command]
@@ -175,10 +298,11 @@ async fn set_preset(state: State<'_, AppState>, preset: String) -> Result<Value,
     )
     .await;
 
-    if let Ok(tray_guard) = state.tray.lock() {
-        if let Some(handles) = tray_guard.as_ref() {
-            let formatted = format_preset_label(&preset);
-            let _ = handles.preset_item.set_text(formatted);
+    if result.is_ok() {
+        if let Ok(tray_guard) = state.tray.lock() {
+            if let Some(handles) = tray_guard.as_ref() {
+                let _ = handles.preset_item.set_text(format_preset_label(&preset));
+            }
         }
     }
 
@@ -205,6 +329,11 @@ async fn toggle_kill_switch(state: State<'_, AppState>, paused: bool) -> Result<
 #[tauri::command]
 async fn get_swarm_sessions(state: State<'_, AppState>) -> Result<Value, String> {
     daemon_json(&state.http, Method::GET, "/api/swarm/sessions", None).await
+}
+
+#[tauri::command]
+async fn get_swarm_blackboard(state: State<'_, AppState>) -> Result<Value, String> {
+    daemon_json(&state.http, Method::GET, "/api/swarm/blackboard", None).await
 }
 
 #[tauri::command]
@@ -235,6 +364,17 @@ async fn probe_hardware(state: State<'_, AppState>) -> Result<Value, String> {
 }
 
 #[tauri::command]
+async fn pull_local_model(state: State<'_, AppState>, model_id: String) -> Result<Value, String> {
+    daemon_json(
+        &state.http,
+        Method::POST,
+        "/api/sidecar/pull",
+        Some(json!({ "model_id": model_id })),
+    )
+    .await
+}
+
+#[tauri::command]
 async fn unload_local_model(
     state: State<'_, AppState>,
     model_id: Option<String>,
@@ -243,7 +383,13 @@ async fn unload_local_model(
         Some(id) => json!({ "model_id": id }),
         None => json!({ "all_idle": true }),
     };
-    daemon_json(&state.http, Method::POST, "/api/sidecar/unload", Some(payload)).await
+    daemon_json(
+        &state.http,
+        Method::POST,
+        "/api/sidecar/unload",
+        Some(payload),
+    )
+    .await
 }
 
 #[tauri::command]
@@ -258,9 +404,8 @@ fn update_tray_status(
         if let Some(handles) = tray_guard.as_ref() {
             let _ = handles.preset_item.set_text(format_preset_label(&preset));
             let health_text = format!(
-                "N* Saúde: {:.0}% ({})",
-                health_pct.clamp(0.0, 100.0),
-                health_label
+                "N* Saúde: {:.0}% ({health_label})",
+                health_pct.clamp(0.0, 100.0)
             );
             let _ = handles.health_item.set_text(health_text);
         }
@@ -279,7 +424,7 @@ fn format_preset_label(preset: &str) -> String {
         "fortress" => "Fortress",
         other => other,
     };
-    format!("Preset: {}", display)
+    format!("Preset: {display}")
 }
 
 fn encode_segment(input: &str) -> String {
@@ -289,26 +434,44 @@ fn encode_segment(input: &str) -> String {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
                 vec![b as char]
             }
-            _ => format!("%{:02X}", b).chars().collect(),
+            _ => format!("%{b:02X}").chars().collect(),
         })
         .collect()
 }
 
 fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
-    let preset_item = MenuItem::with_id(app, "preset_status", "Preset: Economy", false, None::<&str>)?;
-    let health_item = MenuItem::with_id(
+    let preset_item = MenuItem::with_id(app, "preset_status", "Preset: —", false, None::<&str>)?;
+    let health_item = MenuItem::with_id(app, "health_status", "N* Saúde: —", false, None::<&str>)?;
+    let sep1 = PredefinedMenuItem::separator(app)?;
+    let open_item = MenuItem::with_id(
         app,
-        "health_status",
-        "N* Saúde: 78% (Healthy)",
-        false,
+        "open_panel",
+        "Abrir Control Center",
+        true,
         None::<&str>,
     )?;
-    let sep1 = PredefinedMenuItem::separator(app)?;
-    let pause_item =
-        MenuItem::with_id(app, "pause_toggle", "Pause / Kill-Switch", true, None::<&str>)?;
-    let open_item = MenuItem::with_id(app, "open_panel", "Open Panel", true, None::<&str>)?;
+    let restart_item = MenuItem::with_id(
+        app,
+        "restart_daemon",
+        "Reiniciar Daemon",
+        true,
+        None::<&str>,
+    )?;
+    let pause_item = MenuItem::with_id(
+        app,
+        "pause_toggle",
+        "Pausar / Kill-Switch",
+        true,
+        None::<&str>,
+    )?;
     let sep2 = PredefinedMenuItem::separator(app)?;
-    let quit_item = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
+    let quit_item = MenuItem::with_id(
+        app,
+        "quit",
+        "Sair (encerrar app e daemon)",
+        true,
+        None::<&str>,
+    )?;
 
     let menu = Menu::with_items(
         app,
@@ -316,8 +479,9 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
             &preset_item,
             &health_item,
             &sep1,
-            &pause_item,
             &open_item,
+            &restart_item,
+            &pause_item,
             &sep2,
             &quit_item,
         ],
@@ -344,6 +508,18 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id.as_ref() {
             "open_panel" => show_main_window(app),
+            "restart_daemon" => {
+                let handle = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    {
+                        let st = handle.state::<AppState>();
+                        kill_managed_daemon(&st);
+                    }
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    let ok = ensure_daemon_running(&handle).await;
+                    let _ = handle.emit("pctx://daemon-restarted", json!({ "ok": ok }));
+                });
+            }
             "pause_toggle" => {
                 let state = app.state::<AppState>();
                 let next_paused = !state.paused.lock().map(|g| *g).unwrap_or(false);
@@ -362,6 +538,8 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
                 });
             }
             "quit" => {
+                let state = app.state::<AppState>();
+                kill_managed_daemon(&state);
                 app.exit(0);
             }
             _ => {}
@@ -383,7 +561,7 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
 
 fn main() {
     let http = Client::builder()
-        .timeout(Duration::from_secs(4))
+        .timeout(Duration::from_secs(60))
         .build()
         .expect("failed to initialize HTTP client");
 
@@ -391,24 +569,33 @@ fn main() {
         http,
         tray: Mutex::new(None),
         paused: Mutex::new(false),
+        daemon_child: Mutex::new(None),
     };
 
     tauri::Builder::default()
         .manage(state)
         .setup(|app| {
             setup_tray(app.handle())?;
+            let handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                let ok = ensure_daemon_running(&handle).await;
+                let _ = handle.emit("pctx://daemon-ready", json!({ "ok": ok }));
+            });
             Ok(())
         })
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
-                // Keep the System Tray alive when the user closes the panel.
                 api.prevent_close();
                 let _ = window.hide();
             }
         })
         .invoke_handler(tauri::generate_handler![
             get_daemon_config,
+            start_daemon,
+            restart_daemon,
             daemon_health,
+            get_workspaces,
+            select_workspace,
             get_telemetry,
             get_policy,
             save_policy,
@@ -416,11 +603,13 @@ fn main() {
             compile_handoff,
             toggle_kill_switch,
             get_swarm_sessions,
+            get_swarm_blackboard,
             get_browser_recipes,
             rerun_browser_recipe,
             delete_browser_recipe,
             get_local_models,
             probe_hardware,
+            pull_local_model,
             unload_local_model,
             update_tray_status,
         ])
