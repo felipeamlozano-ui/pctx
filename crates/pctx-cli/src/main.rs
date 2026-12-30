@@ -26,7 +26,7 @@ use pctx_core::types::Ctx;
 use pctx_core::vault::ops::{append_checkpoint_atomic, brief_for_role_with_graphify, recall_vault};
 use pctx_core::vault::{resolve_project, resolve_project_graphify, resolve_vault_dir};
 use pctx_core::vault::sync::sync_vault;
-use pctx_core::web::serve_panel;
+use pctx_core::web::{serve_daemon, serve_panel};
 
 const EMBEDDED_SKILL: &str = include_str!("../../../skills/pctx/SKILL.md");
 
@@ -156,6 +156,27 @@ enum Command {
     Policy {
         #[command(subcommand)]
         sub: PolicyCommand,
+    },
+    Daemon {
+        #[arg(long, default_value_t = 4200)]
+        port: u16,
+    },
+    Browser {
+        #[command(subcommand)]
+        sub: BrowserCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum BrowserCommand {
+    Prune {
+        json_file: PathBuf,
+        #[arg(long, default_value_t = pctx_browser::pruner::DEFAULT_MAX_TOKENS)]
+        max_tokens: usize,
+        #[arg(long)]
+        url: Option<String>,
+        #[arg(long)]
+        title: Option<String>,
     },
 }
 
@@ -557,6 +578,41 @@ fn main() {
                 }
             }
         },
+        Command::Daemon { port } => {
+            let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+            rt.block_on(serve_daemon(cli.workspace, rules_dir, port))
+                .expect("daemon failed");
+        }
+        Command::Browser { sub } => match sub {
+            BrowserCommand::Prune {
+                json_file,
+                max_tokens,
+                url,
+                title,
+            } => {
+                let raw = match fs::read_to_string(&json_file) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        eprintln!("pctx browser prune error reading {}: {e}", json_file.display());
+                        std::process::exit(1);
+                    }
+                };
+                let nodes: Vec<pctx_browser::pruner::AxNode> = match serde_json::from_str(&raw) {
+                    Ok(n) => n,
+                    Err(e) => {
+                        eprintln!("pctx browser prune error parsing JSON: {e}");
+                        std::process::exit(1);
+                    }
+                };
+                let snap = pctx_browser::pruner::prune_ax_tree(
+                    &nodes,
+                    url.as_deref(),
+                    title.as_deref(),
+                    max_tokens,
+                );
+                println!("{}", serde_json::to_string_pretty(&snap).expect("json"));
+            }
+        },
     }
 }
 
@@ -773,6 +829,17 @@ fn run_setup(rules_dir: &Path, auto_rule: bool, host: &str) {
     if let Some(doc_path) = rule_doc {
         println!("  rule   : {}", doc_path.display());
     }
+    let rec = pctx_sidecar::probe::probe_system();
+    println!(
+        "  probe  : profile={} layer1={} embedding={} reranker={} slm={} est_ram={}MB",
+        rec.profile,
+        rec.layer1_enabled,
+        rec.embedding_model,
+        rec.reranker_model,
+        rec.slm_model.as_deref().unwrap_or("none"),
+        rec.estimated_ram_mb
+    );
+    println!("           {}", rec.summary);
 }
 
 fn run_hook_command(sub: HookCommand) {

@@ -1,32 +1,60 @@
 use std::collections::hash_map::RandomState;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::hash::{BuildHasher, Hasher};
-use std::io::Write;
+use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use axum::{
-    extract::{Query, Request, State},
+    extract::{Path as AxumPath, Query, Request, State},
     http::{header, Method, StatusCode},
     middleware::{self, Next},
     response::{Html, IntoResponse, Response},
-    routing::{get, post},
+    routing::{delete, get, post},
     Json, Router,
 };
 use serde::Deserialize;
 
+use crate::brain::store::BrainStore;
 use crate::context::{compile_workspace_handoff, load_profile, load_session_history, prepare};
 use crate::core::graph::query_workspace_graph;
 use crate::core::math::{ContextScorer, OptimalHorizonSolver, ScorerConfig};
 use crate::core::memory::{mem_put, mem_search, mem_sync};
+use crate::policy::{Policy, PolicyPreset};
 use crate::types::{Ctx, Result, RunMetric};
+use crate::vault::sessions::read_orchestrator;
+use crate::vault::{resolve_project, resolve_vault_dir};
+
+#[derive(Debug, Clone, Default)]
+struct TranscriptTailState {
+    offset: u64,
+    user_msgs: usize,
+    planner_turns: usize,
+    pctx_calls: usize,
+    swarm_calls: usize,
+    subagents: usize,
+    last_model: String,
+    last_prompt: String,
+}
+
+type TranscriptTailCache = Arc<Mutex<HashMap<PathBuf, TranscriptTailState>>>;
 
 #[derive(Clone)]
 struct AppState {
     workspace: Arc<RwLock<PathBuf>>,
     rules_dir: PathBuf,
     session_token: String,
+    transcript_tail_cache: TranscriptTailCache,
+}
+
+fn new_app_state(workspace: PathBuf, rules_dir: PathBuf, session_token: String) -> Arc<AppState> {
+    Arc::new(AppState {
+        workspace: Arc::new(RwLock::new(workspace)),
+        rules_dir,
+        session_token,
+        transcript_tail_cache: Arc::new(Mutex::new(HashMap::new())),
+    })
 }
 
 fn generate_session_token() -> String {
@@ -85,7 +113,10 @@ async fn csrf_guard(
     req: Request,
     next: Next,
 ) -> Response {
-    if req.method() == Method::POST {
+    if matches!(
+        *req.method(),
+        Method::POST | Method::PUT | Method::DELETE | Method::PATCH
+    ) {
         if let Some(origin) = req.headers().get(header::ORIGIN) {
             let allowed = origin.to_str().map(is_allowed_origin).unwrap_or(false);
             if !allowed {
@@ -115,6 +146,14 @@ async fn csrf_guard(
 }
 
 fn atomic_write_file(path: &Path, content: &str) -> std::io::Result<()> {
+    atomic_write_file_inner(path, content, None)
+}
+
+fn atomic_write_file_inner(
+    path: &Path,
+    content: &str,
+    unix_mode: Option<u32>,
+) -> std::io::Result<()> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)?;
     let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
@@ -125,6 +164,13 @@ fn atomic_write_file(path: &Path, content: &str) -> std::io::Result<()> {
         .unwrap_or(0);
     let tmp = parent.join(format!(".{fname}.{pid}.{nanos}.tmp"));
     let mut file = fs::File::create(&tmp)?;
+    #[cfg(unix)]
+    if let Some(mode) = unix_mode {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(mode))?;
+    }
+    #[cfg(not(unix))]
+    let _ = unix_mode;
     file.write_all(content.as_bytes())?;
     file.sync_all()?;
     drop(file);
@@ -139,6 +185,15 @@ fn atomic_write_file(path: &Path, content: &str) -> std::io::Result<()> {
         return Err(e);
     }
     Ok(())
+}
+
+/// Returns the canonical path where the daemon stores its session token.
+pub fn daemon_token_path() -> PathBuf {
+    crate::paths::home_dir().join(".pctx").join("daemon.token")
+}
+
+fn write_daemon_token(path: &Path, token: &str) -> std::io::Result<()> {
+    atomic_write_file_inner(path, token, Some(0o600))
 }
 
 fn resolve_ws(st: &AppState, q_ws: Option<&Path>) -> PathBuf {
@@ -177,6 +232,12 @@ fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/graph", get(get_graph))
         .route("/api/memory", get(get_memory).post(post_memory))
         .route("/api/swarm", get(get_swarm))
+        .route("/api/swarm/sessions", get(get_swarm_sessions))
+        .route("/api/swarm/blackboard", get(get_swarm_blackboard))
+        .route("/api/policy", get(get_policy).put(put_policy).post(put_policy))
+        .route("/api/policy/preset", post(post_policy_preset))
+        .route("/api/browser/recipes", get(get_browser_recipes))
+        .route("/api/browser/recipes/{name}", delete(delete_browser_recipe))
         .route("/api/handoff", post(post_handoff))
         .route("/api/run", post(post_run))
         .route("/api/rules", get(get_rules).post(post_rules))
@@ -186,16 +247,32 @@ fn build_router(state: Arc<AppState>) -> Router {
 
 pub async fn serve_panel(workspace: PathBuf, rules_dir: PathBuf, port: u16) -> Result<()> {
     record_recent_workspace(&workspace);
-    let state = Arc::new(AppState {
-        workspace: Arc::new(RwLock::new(workspace)),
-        rules_dir,
-        session_token: generate_session_token(),
-    });
+    let state = new_app_state(workspace, rules_dir, generate_session_token());
     let app = build_router(state);
 
     let addr = format!("127.0.0.1:{port}");
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     tracing::info!("pctx panel listening on http://{addr}");
+    axum::serve(listener, app).await?;
+    Ok(())
+}
+
+/// Starts the pctx v4 daemon serving both the control panel and the v4 REST API.
+/// Writes the session token atomically to `~/.pctx/daemon.token` (mode `0600` on Unix).
+pub async fn serve_daemon(workspace: PathBuf, rules_dir: PathBuf, port: u16) -> Result<()> {
+    record_recent_workspace(&workspace);
+    let token = generate_session_token();
+    let token_path = daemon_token_path();
+    write_daemon_token(&token_path, &token)?;
+    let state = new_app_state(workspace, rules_dir, token);
+    let app = build_router(state);
+
+    let addr = format!("127.0.0.1:{port}");
+    let listener = tokio::net::TcpListener::bind(&addr).await?;
+    tracing::info!(
+        "pctx daemon listening on http://{addr} (token: {})",
+        token_path.display()
+    );
     axum::serve(listener, app).await?;
     Ok(())
 }
@@ -485,6 +562,79 @@ async fn post_memory(
     }
 }
 
+fn update_transcript_stats_from_line(state: &mut TranscriptTailState, line: &str) {
+    if line.contains("\"USER_INPUT\"") {
+        state.user_msgs += 1;
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
+            if let Some(c) = v.get("content").and_then(|x| x.as_str()) {
+                let clean = c.replace("<USER_REQUEST>", "").replace("</USER_REQUEST>", "");
+                let trimmed = clean.trim();
+                if !trimmed.is_empty() {
+                    state.last_prompt = trimmed.chars().take(120).collect();
+                }
+            }
+        }
+    } else if line.contains("\"PLANNER_RESPONSE\"") {
+        state.planner_turns += 1;
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
+            if let Some(m) = v.get("model").and_then(|x| x.as_str()) {
+                state.last_model = m.to_string();
+            }
+        }
+    }
+    if line.contains("pctx_") {
+        state.pctx_calls += 1;
+    }
+    if line.contains("\"swarm\"") || line.contains("swarm_") {
+        state.swarm_calls += 1;
+    }
+    if line.contains("invoke_subagent") {
+        state.subagents += 1;
+    }
+}
+
+/// Incrementally tails a `transcript.jsonl` file using a cached byte offset.
+/// Resets automatically if the file shrinks or rotates.
+/// Returns `(bytes_read_this_call, accumulated_stats)`.
+fn read_transcript_incremental(
+    cache: &TranscriptTailCache,
+    path: &Path,
+) -> (u64, TranscriptTailState) {
+    let file_len = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    let entry = guard.entry(path.to_path_buf()).or_default();
+
+    // Reset if file shrank or rotated.
+    if file_len < entry.offset {
+        *entry = TranscriptTailState::default();
+    }
+
+    let mut bytes_read = 0u64;
+    if file_len > entry.offset {
+        if let Ok(file) = fs::File::open(path) {
+            let mut reader = BufReader::new(file);
+            if reader.seek(SeekFrom::Start(entry.offset)).is_ok() {
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    match reader.read_line(&mut line) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            let n_u64 = n as u64;
+                            bytes_read += n_u64;
+                            entry.offset += n_u64;
+                            update_transcript_stats_from_line(entry, &line);
+                        }
+                        Err(_) => break,
+                    }
+                }
+            }
+        }
+    }
+
+    (bytes_read, entry.clone())
+}
+
 async fn get_swarm(
     State(st): State<Arc<AppState>>,
     Query(q): Query<WsQuery>,
@@ -519,56 +669,18 @@ async fn get_swarm(
             for (_, p) in dirs.into_iter().take(12) {
                 let cid = p.file_name().and_then(|n| n.to_str()).unwrap_or("").to_string();
                 let log = p.join(".system_generated").join("logs").join("transcript.jsonl");
-                let raw = fs::read_to_string(&log).unwrap_or_default();
-                let mut user_msgs = 0usize;
-                let mut planner_turns = 0usize;
-                let mut pctx_calls = 0usize;
-                let mut swarm_calls = 0usize;
-                let mut subagents = 0usize;
-                let mut last_model = String::new();
-                let mut last_prompt = String::new();
-
-                for line in raw.lines() {
-                    if line.contains("\"USER_INPUT\"") {
-                        user_msgs += 1;
-                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
-                            if let Some(c) = v.get("content").and_then(|x| x.as_str()) {
-                                let clean = c.replace("<USER_REQUEST>", "").replace("</USER_REQUEST>", "");
-                                let trimmed = clean.trim();
-                                if !trimmed.is_empty() {
-                                    last_prompt = trimmed.chars().take(120).collect();
-                                }
-                            }
-                        }
-                    } else if line.contains("\"PLANNER_RESPONSE\"") {
-                        planner_turns += 1;
-                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
-                            if let Some(m) = v.get("model").and_then(|x| x.as_str()) {
-                                last_model = m.to_string();
-                            }
-                        }
-                    }
-                    if line.contains("pctx_") {
-                        pctx_calls += 1;
-                    }
-                    if line.contains("\"swarm\"") || line.contains("swarm_") {
-                        swarm_calls += 1;
-                    }
-                    if line.contains("invoke_subagent") {
-                        subagents += 1;
-                    }
-                }
+                let (_, stats) = read_transcript_incremental(&st.transcript_tail_cache, &log);
 
                 sessions.push(serde_json::json!({
                     "id": cid,
                     "short_id": cid.chars().take(8).collect::<String>(),
-                    "user_msgs": user_msgs,
-                    "planner_turns": planner_turns,
-                    "pctx_calls": pctx_calls,
-                    "swarm_calls": swarm_calls,
-                    "subagents": subagents,
-                    "model": last_model,
-                    "last_prompt": last_prompt,
+                    "user_msgs": stats.user_msgs,
+                    "planner_turns": stats.planner_turns,
+                    "pctx_calls": stats.pctx_calls,
+                    "swarm_calls": stats.swarm_calls,
+                    "subagents": stats.subagents,
+                    "model": stats.last_model,
+                    "last_prompt": stats.last_prompt,
                 }));
             }
         }
@@ -580,6 +692,253 @@ async fn get_swarm(
         "blackboard": entries,
         "sessions": sessions,
     }))
+}
+
+async fn get_policy(
+    State(st): State<Arc<AppState>>,
+    Query(q): Query<WsQuery>,
+) -> Json<serde_json::Value> {
+    let ws = resolve_ws(&st, q.workspace.as_deref());
+    let policy = Policy::load_for_workspace(&ws);
+    Json(serde_json::to_value(policy).unwrap_or_default())
+}
+
+async fn put_policy(
+    State(st): State<Arc<AppState>>,
+    Query(q): Query<WsQuery>,
+    Json(policy): Json<Policy>,
+) -> impl IntoResponse {
+    let ws = resolve_ws(&st, q.workspace.as_deref());
+    match Policy::save_atomic(&ws, &policy) {
+        Ok(path) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "ok": true,
+                "path": path.to_string_lossy(),
+                "policy": policy,
+            })),
+        ),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "ok": false, "error": e.to_string() })),
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+struct PolicyPresetReq {
+    preset: String,
+}
+
+async fn post_policy_preset(
+    State(st): State<Arc<AppState>>,
+    Query(q): Query<WsQuery>,
+    Json(body): Json<PolicyPresetReq>,
+) -> impl IntoResponse {
+    let preset = match body.preset.trim().to_ascii_lowercase().as_str() {
+        "observe" => PolicyPreset::Observe,
+        "balanced" => PolicyPreset::Balanced,
+        "economy" => PolicyPreset::Economy,
+        "fortress" => PolicyPreset::Fortress,
+        other => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "ok": false,
+                    "error": format!("unknown preset '{other}' (expected observe|balanced|economy|fortress)")
+                })),
+            );
+        }
+    };
+    let ws = resolve_ws(&st, q.workspace.as_deref());
+    let policy = Policy::for_preset(preset);
+    match Policy::save_atomic(&ws, &policy) {
+        Ok(path) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "ok": true,
+                "preset": preset.as_str(),
+                "path": path.to_string_lossy(),
+                "policy": policy,
+            })),
+        ),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "ok": false, "error": e.to_string() })),
+        ),
+    }
+}
+
+fn collect_session_dirs(root: &Path, source: &str, out: &mut Vec<serde_json::Value>) {
+    let Ok(rd) = fs::read_dir(root) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let dir = entry.path();
+        if !dir.is_dir() {
+            continue;
+        }
+        let session_id = dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("unknown")
+            .to_string();
+        if let Ok((fm, _)) = read_orchestrator(&dir) {
+            out.push(serde_json::json!({
+                "session_id": fm.session_id,
+                "project": fm.project,
+                "source": source,
+                "path": dir.to_string_lossy(),
+                "tasks": fm.tasks,
+            }));
+        } else {
+            out.push(serde_json::json!({
+                "session_id": session_id,
+                "source": source,
+                "path": dir.to_string_lossy(),
+                "tasks": [],
+            }));
+        }
+    }
+}
+
+async fn get_swarm_sessions(
+    State(st): State<Arc<AppState>>,
+    Query(q): Query<WsQuery>,
+) -> Json<serde_json::Value> {
+    let ws = resolve_ws(&st, q.workspace.as_deref());
+    let mut sessions = Vec::new();
+
+    if let Ok(store) = BrainStore::open_readonly(&ws) {
+        if let Ok(mut stmt) = store.conn().prepare(
+            "SELECT session_id, workspace_slug, dag_json, current_epoch, status, created_at, updated_at
+             FROM swarm_sessions ORDER BY updated_at DESC LIMIT 50",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |row| {
+                let dag_raw: String = row.get(2)?;
+                let dag: serde_json::Value =
+                    serde_json::from_str(&dag_raw).unwrap_or(serde_json::json!([]));
+                Ok(serde_json::json!({
+                    "session_id": row.get::<_, String>(0)?,
+                    "workspace_slug": row.get::<_, String>(1)?,
+                    "dag": dag,
+                    "current_epoch": row.get::<_, i64>(3)?,
+                    "status": row.get::<_, String>(4)?,
+                    "created_at": row.get::<_, i64>(5)?,
+                    "updated_at": row.get::<_, i64>(6)?,
+                    "source": "sqlite",
+                }))
+            }) {
+                for r in rows.flatten() {
+                    sessions.push(r);
+                }
+            }
+        }
+    }
+
+    collect_session_dirs(&ws.join(".pctx").join("sessions"), "workspace", &mut sessions);
+    let vdir = resolve_vault_dir(None);
+    if vdir.is_dir() {
+        let slug = resolve_project(&vdir, &ws, None);
+        collect_session_dirs(
+            &vdir.join("01_projects").join(slug).join("sessions"),
+            "vault",
+            &mut sessions,
+        );
+    }
+
+    Json(serde_json::json!({
+        "workspace": ws.to_string_lossy(),
+        "sessions": sessions,
+    }))
+}
+
+async fn get_swarm_blackboard(
+    State(st): State<Arc<AppState>>,
+    Query(q): Query<WsQuery>,
+) -> Json<serde_json::Value> {
+    let ws = resolve_ws(&st, q.workspace.as_deref());
+    match mem_sync(&ws, q.since_seq.unwrap_or(0), None, 32768) {
+        Ok((latest_seq, entries)) => Json(serde_json::json!({
+            "workspace": ws.to_string_lossy(),
+            "latest_seq": latest_seq,
+            "entries": entries,
+        })),
+        Err(e) => Json(serde_json::json!({
+            "workspace": ws.to_string_lossy(),
+            "latest_seq": 0,
+            "entries": [],
+            "error": e.to_string(),
+        })),
+    }
+}
+
+async fn get_browser_recipes(
+    State(st): State<Arc<AppState>>,
+    Query(q): Query<WsQuery>,
+) -> Json<serde_json::Value> {
+    let ws = resolve_ws(&st, q.workspace.as_deref());
+    let mut recipes = Vec::new();
+    if let Ok(store) = BrainStore::open_readonly(&ws) {
+        if let Ok(mut stmt) = store.conn().prepare(
+            "SELECT id, name, url_pattern, steps_json, fallbacks_json, success_count, fail_count, last_used_at
+             FROM browser_recipes ORDER BY name ASC",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |row| {
+                let steps_raw: String = row.get(3)?;
+                let fallbacks_raw: String = row.get(4)?;
+                Ok(serde_json::json!({
+                    "id": row.get::<_, i64>(0)?,
+                    "name": row.get::<_, String>(1)?,
+                    "url_pattern": row.get::<_, String>(2)?,
+                    "steps": serde_json::from_str::<serde_json::Value>(&steps_raw).unwrap_or(serde_json::json!([])),
+                    "fallbacks": serde_json::from_str::<serde_json::Value>(&fallbacks_raw).unwrap_or(serde_json::json!([])),
+                    "success_count": row.get::<_, i64>(5)?,
+                    "fail_count": row.get::<_, i64>(6)?,
+                    "last_used_at": row.get::<_, Option<i64>>(7)?,
+                }))
+            }) {
+                for r in rows.flatten() {
+                    recipes.push(r);
+                }
+            }
+        }
+    }
+    Json(serde_json::json!({
+        "workspace": ws.to_string_lossy(),
+        "recipes": recipes,
+    }))
+}
+
+async fn delete_browser_recipe(
+    State(st): State<Arc<AppState>>,
+    AxumPath(name): AxumPath<String>,
+    Query(q): Query<WsQuery>,
+) -> impl IntoResponse {
+    let ws = resolve_ws(&st, q.workspace.as_deref());
+    match BrainStore::open(&ws) {
+        Ok(store) => match store
+            .conn()
+            .execute("DELETE FROM browser_recipes WHERE name = ?1", [&name])
+        {
+            Ok(0) => (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({ "ok": false, "error": "recipe not found", "name": name })),
+            ),
+            Ok(deleted) => (
+                StatusCode::OK,
+                Json(serde_json::json!({ "ok": true, "deleted": deleted, "name": name })),
+            ),
+            Err(e) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "ok": false, "error": e.to_string() })),
+            ),
+        },
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "ok": false, "error": e.to_string() })),
+        ),
+    }
 }
 
 async fn get_dashboard(
@@ -1837,11 +2196,7 @@ mod tests {
         fs::write(dir.join("entities.toml"), "secret = \"old\"\n").unwrap();
 
         let token = "test-session-token-123456";
-        let state = Arc::new(AppState {
-            workspace: Arc::new(RwLock::new(dir.clone())),
-            rules_dir: dir.clone(),
-            session_token: token.to_string(),
-        });
+        let state = new_app_state(dir.clone(), dir.clone(), token.to_string());
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let app = build_router(state);
@@ -1917,6 +2272,233 @@ mod tests {
             fs::read_to_string(dir.join("entities.toml")).unwrap(),
             ""
         );
+
+        server.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn http_body(resp: &str) -> &str {
+        resp.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("")
+    }
+
+    #[test]
+    fn incremental_transcript_tailer_reads_only_appended_bytes() {
+        let dir = std::env::temp_dir().join(format!(
+            "pctx_tailer_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("transcript.jsonl");
+        let line1 = "{\"type\":\"USER_INPUT\",\"content\":\"<USER_REQUEST>hello world</USER_REQUEST>\"}\n";
+        fs::write(&path, line1).unwrap();
+
+        let cache: TranscriptTailCache = Arc::new(Mutex::new(HashMap::new()));
+
+        let (read1, s1) = read_transcript_incremental(&cache, &path);
+        assert_eq!(read1, line1.len() as u64);
+        assert_eq!(s1.user_msgs, 1);
+        assert_eq!(s1.last_prompt, "hello world");
+
+        // No change -> 0 bytes read.
+        let (read_noop, s_noop) = read_transcript_incremental(&cache, &path);
+        assert_eq!(read_noop, 0);
+        assert_eq!(s_noop.user_msgs, 1);
+
+        // Append line2 -> only line2.len() bytes read.
+        let line2 = "{\"type\":\"PLANNER_RESPONSE\",\"model\":\"gemini-test\",\"tool\":\"pctx_code\",\"swarm\":\"swarm_wait\"}\n";
+        {
+            use std::fs::OpenOptions;
+            let mut f = OpenOptions::new().append(true).open(&path).unwrap();
+            f.write_all(line2.as_bytes()).unwrap();
+        }
+        let (read2, s2) = read_transcript_incremental(&cache, &path);
+        assert_eq!(read2, line2.len() as u64);
+        assert_eq!(s2.user_msgs, 1);
+        assert_eq!(s2.planner_turns, 1);
+        assert_eq!(s2.pctx_calls, 1);
+        assert_eq!(s2.swarm_calls, 1);
+        assert_eq!(s2.last_model, "gemini-test");
+
+        // Truncate/rotate file -> resets offset and re-reads from 0.
+        let line3 = "{\"type\":\"USER_INPUT\",\"content\":\"rotated\"}\n";
+        fs::write(&path, line3).unwrap();
+        let (read3, s3) = read_transcript_incremental(&cache, &path);
+        assert_eq!(read3, line3.len() as u64);
+        assert_eq!(s3.user_msgs, 1);
+        assert_eq!(s3.planner_turns, 0);
+        assert_eq!(s3.last_prompt, "rotated");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn daemon_policy_and_recipes_rest_endpoints() {
+        let dir = std::env::temp_dir().join(format!(
+            "pctx_web_v4_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        // Seed a browser recipe in brain.db.
+        {
+            let store = BrainStore::open(&dir).unwrap();
+            store
+                .conn()
+                .execute(
+                    "INSERT INTO browser_recipes (name, url_pattern, steps_json, fallbacks_json, success_count, fail_count)
+                     VALUES (?1, ?2, ?3, ?4, 3, 1)",
+                    [
+                        "login_flow",
+                        "https://example.com/login",
+                        r#"[{"action":"click","target":"submit"}]"#,
+                        "[]",
+                    ],
+                )
+                .unwrap();
+        }
+
+        // Seed a swarm session in memory.redb.
+        mem_put(&dir, "worker-1", "shared", "k1", "v1", None).unwrap();
+
+        let token = "daemon-v4-test-token";
+        let state = new_app_state(dir.clone(), dir.clone(), token.to_string());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = build_router(state);
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        // GET /api/policy returns default policy.
+        let r_pol = raw_http(
+            addr,
+            "GET /api/policy HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(status_code(&r_pol), 200);
+        let v_pol: serde_json::Value = serde_json::from_str(http_body(&r_pol)).unwrap();
+        assert_eq!(v_pol["preset"], "economy");
+
+        // PUT /api/policy without token -> 403.
+        let fortress = serde_json::to_string(&Policy::for_preset(PolicyPreset::Fortress)).unwrap();
+        let r_put_unauth = raw_http(
+            addr,
+            &format!(
+                "PUT /api/policy HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{fortress}",
+                fortress.len()
+            ),
+        )
+        .await;
+        assert_eq!(status_code(&r_put_unauth), 403);
+
+        // PUT /api/policy with token -> 200 and saves policy.toml.
+        let r_put_ok = raw_http(
+            addr,
+            &format!(
+                "PUT /api/policy HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nX-Pctx-Token: {token}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{fortress}",
+                fortress.len()
+            ),
+        )
+        .await;
+        assert_eq!(status_code(&r_put_ok), 200);
+        assert_eq!(Policy::load_for_workspace(&dir).preset, PolicyPreset::Fortress);
+
+        // POST /api/policy/preset -> balanced.
+        let preset_body = r#"{"preset":"balanced"}"#;
+        let r_preset = raw_http(
+            addr,
+            &format!(
+                "POST /api/policy/preset HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nX-Pctx-Token: {token}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{preset_body}",
+                preset_body.len()
+            ),
+        )
+        .await;
+        assert_eq!(status_code(&r_preset), 200);
+        assert_eq!(Policy::load_for_workspace(&dir).preset, PolicyPreset::Balanced);
+
+        // GET /api/swarm/blackboard returns redb entry.
+        let r_bb = raw_http(
+            addr,
+            "GET /api/swarm/blackboard HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(status_code(&r_bb), 200);
+        let v_bb: serde_json::Value = serde_json::from_str(http_body(&r_bb)).unwrap();
+        assert_eq!(v_bb["entries"][0]["key"], "k1");
+
+        // GET /api/swarm/sessions responds 200.
+        let r_sess = raw_http(
+            addr,
+            "GET /api/swarm/sessions HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(status_code(&r_sess), 200);
+
+        // GET /api/browser/recipes returns seeded recipe.
+        let r_rec = raw_http(
+            addr,
+            "GET /api/browser/recipes HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(status_code(&r_rec), 200);
+        let v_rec: serde_json::Value = serde_json::from_str(http_body(&r_rec)).unwrap();
+        assert_eq!(v_rec["recipes"].as_array().unwrap().len(), 1);
+        assert_eq!(v_rec["recipes"][0]["name"], "login_flow");
+
+        // DELETE /api/browser/recipes/login_flow without token -> 403.
+        let r_del_unauth = raw_http(
+            addr,
+            "DELETE /api/browser/recipes/login_flow HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(status_code(&r_del_unauth), 403);
+
+        // DELETE /api/browser/recipes/login_flow with token -> 200.
+        let r_del = raw_http(
+            addr,
+            &format!(
+                "DELETE /api/browser/recipes/login_flow HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Pctx-Token: {token}\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        assert_eq!(status_code(&r_del), 200);
+
+        // Recipe is now gone -> GET returns empty, second DELETE returns 404.
+        let r_rec_after = raw_http(
+            addr,
+            "GET /api/browser/recipes HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        let v_rec_after: serde_json::Value = serde_json::from_str(http_body(&r_rec_after)).unwrap();
+        assert_eq!(v_rec_after["recipes"].as_array().unwrap().len(), 0);
+
+        let r_del_404 = raw_http(
+            addr,
+            &format!(
+                "DELETE /api/browser/recipes/login_flow HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Pctx-Token: {token}\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        assert_eq!(status_code(&r_del_404), 404);
+
+        // Token file write sets 0600 on Unix.
+        let tok_path = dir.join("daemon.token");
+        write_daemon_token(&tok_path, token).unwrap();
+        assert_eq!(fs::read_to_string(&tok_path).unwrap(), token);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&tok_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
 
         server.abort();
         let _ = fs::remove_dir_all(&dir);
