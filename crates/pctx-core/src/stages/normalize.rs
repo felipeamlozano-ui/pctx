@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::UNIX_EPOCH;
@@ -7,7 +8,7 @@ use std::time::UNIX_EPOCH;
 use regex::Regex;
 use serde::Deserialize;
 
-use crate::types::{Applied, Ctx, Intent, PctxError, Result, Stage, StageId};
+use crate::types::{Applied, Ctx, Intent, Result, Stage, StageId};
 
 #[derive(Deserialize)]
 struct FillerRules {
@@ -99,35 +100,79 @@ impl Stage for NormalizeStage {
         });
         let ws_re = WS_RE.get_or_init(|| Regex::new(r"[ \t]+").expect("valid ws regex"));
 
-        let mut protected: Vec<String> = Vec::new();
-        let mut span_ids: HashMap<String, usize> = HashMap::new();
-        let masked = span_re
-            .replace_all(&intent.raw, |caps: &regex::Captures<'_>| {
-                let val = &caps[0];
-                let idx = if let Some(&existing) = span_ids.get(val) {
-                    existing
+        let mut segments = Vec::new();
+        let mut cursor = 0usize;
+        for m in span_re.find_iter(&intent.raw) {
+            if m.start() > cursor {
+                segments.push((cursor..m.start(), false));
+            }
+            segments.push((m.range(), true));
+            cursor = m.end();
+        }
+        if cursor < intent.raw.len() {
+            segments.push((cursor..intent.raw.len(), false));
+        }
+
+        let filler_re = Self::compiled_filler(ctx);
+        // Group segments into logical lines without splitting inside protected spans.
+        let mut logical_lines: Vec<Vec<(String, bool)>> = vec![Vec::new()];
+        for (range, is_protected) in segments {
+            if is_protected {
+                logical_lines
+                    .last_mut()
+                    .expect("at least one line")
+                    .push((intent.raw[range].to_string(), true));
+            } else {
+                let raw_text = &intent.raw[range];
+                let defilled = if let Some(ref re) = filler_re {
+                    re.replace_all(raw_text, "").into_owned()
                 } else {
-                    let id = protected.len();
-                    protected.push(val.to_string());
-                    span_ids.insert(val.to_string(), id);
-                    id
+                    raw_text.to_string()
                 };
-                format!("@@P{idx}@@")
-            })
-            .into_owned();
-
-        let mut cleaned = if let Some(filler_re) = Self::compiled_filler(ctx) {
-            filler_re.replace_all(&masked, "").into_owned()
-        } else {
-            masked
-        };
-
-        cleaned = ws_re.replace_all(&cleaned, " ").into_owned();
+                let mut first = true;
+                for part in defilled.split('\n') {
+                    if !first {
+                        logical_lines.push(Vec::new());
+                    }
+                    first = false;
+                    if !part.is_empty() {
+                        logical_lines
+                            .last_mut()
+                            .expect("at least one line")
+                            .push((part.to_string(), false));
+                    }
+                }
+            }
+        }
 
         let mut seen = HashSet::new();
         let mut lines = Vec::new();
-        for line in cleaned.lines() {
-            let trimmed = line.trim();
+        for parts in logical_lines {
+            let mut rendered = String::new();
+            let mut protected_spans: Vec<(Range<usize>, String)> = Vec::new();
+            for (text, is_protected) in parts {
+                if is_protected {
+                    let start = rendered.len();
+                    rendered.push_str(&text);
+                    protected_spans.push((start..rendered.len(), text));
+                } else {
+                    rendered.push_str(&text);
+                }
+            }
+            // Collapse horizontal whitespace strictly outside protected byte ranges.
+            let mut collapsed = String::with_capacity(rendered.len());
+            let mut pos = 0usize;
+            for (span, original) in protected_spans {
+                if span.start > pos {
+                    collapsed.push_str(&ws_re.replace_all(&rendered[pos..span.start], " "));
+                }
+                collapsed.push_str(&original);
+                pos = span.end;
+            }
+            if pos < rendered.len() {
+                collapsed.push_str(&ws_re.replace_all(&rendered[pos..], " "));
+            }
+            let trimmed = collapsed.trim_matches([' ', '\t', '\r']);
             if trimmed.is_empty() {
                 continue;
             }
@@ -136,16 +181,47 @@ impl Stage for NormalizeStage {
             }
         }
 
-        let mut result = lines.join("\n");
-        for (idx, val) in protected.into_iter().enumerate() {
-            result = result.replace(&format!("@@P{idx}@@"), &val);
-        }
-
+        let result = lines.join("\n");
         if result == intent.raw {
             return Ok(Applied::Skipped);
         }
         intent.raw = result;
-        let _ = PctxError::Stage;
         Ok(Applied::Modified)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::context::load_profile;
+    use crate::types::TaskKind;
+
+    fn test_ctx() -> Ctx {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let rules_dir = root.join("rules");
+        Ctx {
+            workspace: root,
+            profile: load_profile(&rules_dir),
+            rules_dir,
+            artifact_path: None,
+        }
+    }
+
+    #[test]
+    fn literal_placeholder_in_input_does_not_collide() {
+        let prompt = "Check @@P0@@ and `src/main.rs` plus @@P0@@";
+        let mut intent = Intent::new(prompt, TaskKind::Explain);
+        let applied = NormalizeStage.apply(&mut intent, &test_ctx()).unwrap();
+        assert_eq!(applied, Applied::Skipped);
+        assert_eq!(intent.raw, prompt);
+    }
+
+    #[test]
+    fn literal_placeholder_survives_dedup_and_whitespace_normalization() {
+        let prompt = "hello   @@P0@@\nhello   `a.rs`\nhello   `a.rs`";
+        let mut intent = Intent::new(prompt, TaskKind::Explain);
+        let applied = NormalizeStage.apply(&mut intent, &test_ctx()).unwrap();
+        assert_eq!(applied, Applied::Modified);
+        assert_eq!(intent.raw, "hello @@P0@@\nhello `a.rs`");
     }
 }
