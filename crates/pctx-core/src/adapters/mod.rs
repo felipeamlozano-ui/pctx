@@ -50,7 +50,7 @@ pub fn merge_json_mcp_entry(existing_raw: &str, bin_path: &Path, _rules_path: &P
             "args": [
                 "serve-mcp",
                 "--profile",
-                "minimal"
+                "v4"
             ]
         }),
     );
@@ -84,7 +84,7 @@ pub fn merge_toml_mcp_entry(existing_raw: &str, bin_path: &Path, _rules_path: &P
         toml::Value::Array(vec![
             toml::Value::String("serve-mcp".to_string()),
             toml::Value::String("--profile".to_string()),
-            toml::Value::String("minimal".to_string()),
+            toml::Value::String("v4".to_string()),
         ]),
     );
     servers
@@ -351,7 +351,10 @@ mod tests {
         let jv: Value = serde_json::from_str(&json_out).unwrap();
         assert!(jv["mcpServers"]["other"].is_object());
         assert_eq!(jv["mcpServers"]["pctx"]["command"], "/usr/local/bin/pctx");
-        assert_eq!(jv["mcpServers"]["pctx"]["args"][0], "serve-mcp");
+        assert_eq!(
+            jv["mcpServers"]["pctx"]["args"],
+            json!(["serve-mcp", "--profile", "v4"])
+        );
 
         let toml_out =
             CodexAdapter.render_mcp_entry("[mcp_servers.other]\ncommand = \"echo\"\n", bin, rules);
@@ -362,8 +365,40 @@ mod tests {
             Some("/usr/local/bin/pctx")
         );
         assert_eq!(
-            tv["mcp_servers"]["pctx"]["args"][0].as_str(),
-            Some("serve-mcp")
+            tv["mcp_servers"]["pctx"]["args"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_str().unwrap())
+                .collect::<Vec<_>>(),
+            vec!["serve-mcp", "--profile", "v4"]
         );
+
+        for adapter in all_adapters() {
+            let rendered = adapter.render_mcp_entry("", bin, rules);
+            if adapter.id() == "codex" {
+                let tv: toml::Value = toml::from_str(&rendered).unwrap();
+                assert_eq!(
+                    tv["mcp_servers"]["pctx"]["args"][1].as_str(),
+                    Some("--profile"),
+                    "adapter {} missing --profile",
+                    adapter.id()
+                );
+                assert_eq!(
+                    tv["mcp_servers"]["pctx"]["args"][2].as_str(),
+                    Some("v4"),
+                    "adapter {} must emit v4 profile",
+                    adapter.id()
+                );
+            } else {
+                let jv: Value = serde_json::from_str(&rendered).unwrap();
+                assert_eq!(
+                    jv["mcpServers"]["pctx"]["args"],
+                    json!(["serve-mcp", "--profile", "v4"]),
+                    "adapter {} must emit v4 profile",
+                    adapter.id()
+                );
+            }
+        }
     }
 }
