@@ -4,3 +4,8 @@
 /.pctx
 
 dist/
+
+# Tauri desktop build artifacts
+/crates/pctx-desktop/src-tauri/target/
+/crates/pctx-desktop/src-tauri/gen/
+/crates/pctx-desktop/src-tauri/Cargo.lock
