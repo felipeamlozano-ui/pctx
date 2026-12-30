@@ -9,6 +9,8 @@ path = "src/main.rs"
 
 [dependencies]
 pctx-core = { path = "../pctx-core" }
+pctx-browser = { path = "../pctx-browser" }
+pctx-sidecar = { path = "../pctx-sidecar" }
 clap.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

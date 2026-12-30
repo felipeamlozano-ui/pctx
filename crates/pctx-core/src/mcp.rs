@@ -9,36 +9,43 @@ use crate::brain::hook::is_valid_project_root;
 use crate::brain::store::{format_recall_compact, BrainStore, RecallKind, RememberInput};
 use crate::context::{
     compile_workspace_handoff, expand_file, load_profile, log_restore_metric, prepare,
-    record_session_turn, PreparedPackage,
+    record_session_turn, skeletonize_workspace_file, PreparedPackage,
 };
-use crate::core::graph::query_workspace_graph;
+use crate::core::graph::{
+    query_workspace_callees, query_workspace_callers, query_workspace_graph,
+    query_workspace_impact, query_workspace_tests_for,
+};
 use crate::core::math::TurnTelemetry;
 use crate::core::memory::{mem_put, mem_search, mem_sync};
+use crate::core::packer::log_fold::LogEntropyFolder;
+use crate::policy::Policy;
 use crate::stages::restore::RestoreStage;
 use crate::types::{Ctx, Intent, Result, RunMetric, TaskKind};
 use crate::vault::ops::{
-    append_checkpoint_atomic, board_for_role, recall_vault, skill_get, skill_match_for_project,
-    update_task_atomic,
+    append_checkpoint_atomic, board_for_role, brief_for_role_with_graphify, recall_vault,
+    skill_get, skill_match_for_project, update_task_atomic,
 };
-use crate::vault::{resolve_project, resolve_vault_dir};
+use crate::vault::{resolve_project, resolve_project_graphify, resolve_vault_dir};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum McpProfile {
     Minimal,
     Full,
+    V4,
 }
 
 impl McpProfile {
     pub fn parse(s: &str) -> Self {
         match s.trim().to_ascii_lowercase().as_str() {
             "full" => Self::Full,
+            "v4" => Self::V4,
             _ => Self::Minimal,
         }
     }
 }
 
 pub fn run_stdio_server(default_workspace: PathBuf, rules_dir: PathBuf) -> Result<()> {
-    run_stdio_server_with_profile(default_workspace, rules_dir, McpProfile::Minimal)
+    run_stdio_server_with_profile(default_workspace, rules_dir, McpProfile::V4)
 }
 
 pub fn run_stdio_server_with_profile(
@@ -97,6 +104,22 @@ pub fn run_stdio_server_with_profile(
 }
 
 pub fn tool_schemas(profile: McpProfile) -> Value {
+    if profile == McpProfile::V4 {
+        let s = json!({"type":"string"});
+        let i = json!({"type":"integer"});
+        let b = json!({"type":"boolean"});
+        return json!([
+            {"name":"pctx_code","description":"Recall,skeleton,expand,graph.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["recall","skeleton","expand","callers","callees","impact","tests"]},"workspace":s,"query":s,"target":s,"path":s,"start_line":i,"max_lines":i},"required":["action"]}},
+            {"name":"pctx_swarm","description":"Swarm & blackboard.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["plan","slice","publish","sync","merge","status"]},"workspace":s,"key":s,"value":s,"since_seq":i,"namespace":s},"required":["action"]}},
+            {"name":"pctx_browser","description":"DOM inspect,playbook,recipe.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["inspect","run_playbook","run_recipe","save_recipe"]},"workspace":s,"url":s,"recipe":s,"max_tokens":i},"required":["action"]}},
+            {"name":"pctx_vault","description":"Board,tasks,brief,checkpoint,remember.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["board","task_update","brief","checkpoint","remember"]},"workspace":s,"role":s,"task_id":s,"done":b,"summary":s},"required":["action","workspace"]}},
+            {"name":"pctx_skill","description":"Match/get vault skill.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["match","get"]},"workspace":s,"prompt":s,"id":s,"full":b},"required":["action","workspace"]}},
+            {"name":"pctx_handoff","description":"Health(N*) & handoff.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["health","compile"]},"workspace":s,"next_step":s,"max_tokens":i,"t_used":i}}},
+            {"name":"pctx_log","description":"Fold log / diff summary.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["fold","diff_summary"]},"text":s,"passed":b},"required":["action","text"]}},
+            {"name":"pctx_policy","description":"Policy status/explain.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["status","explain"]},"workspace":s},"required":["action"]}}
+        ]);
+    }
+
     let minimal = vec![
         json!({
             "name": "pctx_recall",
@@ -592,6 +615,13 @@ pub fn dispatch_tool(name: &str, args: &Value, default_ws: &Path, rules_dir: &Pa
             }
         }
         "pctx_handoff" => {
+            let action = args.get("action").and_then(Value::as_str).unwrap_or("");
+            if action.eq_ignore_ascii_case("health") {
+                if args.get("t_used").is_some() {
+                    return dispatch_tool("pctx_session_tick", args, default_ws, rules_dir);
+                }
+                return text_result(&compute_stats_json(&ws));
+            }
             let next_step = args
                 .get("next_step")
                 .and_then(Value::as_str)
@@ -693,6 +723,201 @@ pub fn dispatch_tool(name: &str, args: &Value, default_ws: &Path, rules_dir: &Pa
                     ),
                     Err(e) => text_result(&format!("error: {e}")),
                 }
+            }
+        }
+        "pctx_code" => {
+            let action = args.get("action").and_then(Value::as_str).unwrap_or("");
+            match action {
+                "recall" => dispatch_tool("pctx_recall", args, default_ws, rules_dir),
+                "expand" => dispatch_tool("pctx_expand", args, default_ws, rules_dir),
+                "skeleton" => {
+                    let path = args.get("path").or_else(|| args.get("target")).and_then(Value::as_str).unwrap_or("");
+                    match skeletonize_workspace_file(&ws, path) {
+                        Ok(skel) => text_result(&skel),
+                        Err(e) => text_result(&format!("error: {e}")),
+                    }
+                }
+                "callers" => {
+                    let target = args.get("target").or_else(|| args.get("query")).and_then(Value::as_str).unwrap_or("");
+                    let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(20) as usize;
+                    match query_workspace_callers(&ws, target, limit) {
+                        Ok(edges) => text_result(&serde_json::to_string_pretty(&edges).unwrap_or_default()),
+                        Err(e) => text_result(&format!("error: {e}")),
+                    }
+                }
+                "callees" => {
+                    let target = args.get("target").or_else(|| args.get("query")).and_then(Value::as_str).unwrap_or("");
+                    let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(20) as usize;
+                    match query_workspace_callees(&ws, target, limit) {
+                        Ok(edges) => text_result(&serde_json::to_string_pretty(&edges).unwrap_or_default()),
+                        Err(e) => text_result(&format!("error: {e}")),
+                    }
+                }
+                "impact" => {
+                    let target = args.get("target").or_else(|| args.get("query")).and_then(Value::as_str).unwrap_or("");
+                    let depth = args.get("depth").and_then(Value::as_u64).unwrap_or(3) as usize;
+                    match query_workspace_impact(&ws, target, depth) {
+                        Ok(edges) => text_result(&serde_json::to_string_pretty(&edges).unwrap_or_default()),
+                        Err(e) => text_result(&format!("error: {e}")),
+                    }
+                }
+                "tests" => {
+                    let target = args.get("target").or_else(|| args.get("query")).and_then(Value::as_str).unwrap_or("");
+                    match query_workspace_tests_for(&ws, target) {
+                        Ok(tests) => text_result(&serde_json::to_string_pretty(&tests).unwrap_or_default()),
+                        Err(e) => text_result(&format!("error: {e}")),
+                    }
+                }
+                _ => text_result(&format!("error: unknown pctx_code action '{action}'")),
+            }
+        }
+        "pctx_swarm" => {
+            let action = args.get("action").and_then(Value::as_str).unwrap_or("");
+            match action {
+                "publish" => dispatch_tool("pctx_mem_put", args, default_ws, rules_dir),
+                "sync" => dispatch_tool("pctx_mem_sync", args, default_ws, rules_dir),
+                "plan" | "slice" | "merge" | "status" => text_result(
+                    &json!({
+                        "ok": true,
+                        "action": action,
+                        "workspace": ws.display().to_string(),
+                        "status": "ready",
+                        "note": "Use pctx_swarm publish/sync for redb blackboard coordination; daemon swarm runner binds plan/slice/merge/status."
+                    })
+                    .to_string(),
+                ),
+                _ => text_result(&format!("error: unknown pctx_swarm action '{action}'")),
+            }
+        }
+        "pctx_browser" => {
+            let action = args.get("action").and_then(Value::as_str).unwrap_or("");
+            match action {
+                "inspect" | "run_playbook" | "run_recipe" | "save_recipe" => text_result(
+                    &json!({
+                        "ok": true,
+                        "action": action,
+                        "workspace": ws.display().to_string(),
+                        "url": args.get("url").cloned().unwrap_or(Value::Null),
+                        "recipe": args.get("recipe").cloned().unwrap_or(Value::Null),
+                        "max_tokens": args.get("max_tokens").and_then(Value::as_u64).unwrap_or(800),
+                        "status": "pending_browser_binding",
+                        "note": "Ready to bind to pctx-browser CDP/playbook/recipe runner."
+                    })
+                    .to_string(),
+                ),
+                _ => text_result(&format!("error: unknown pctx_browser action '{action}'")),
+            }
+        }
+        "pctx_vault" => {
+            let action = args.get("action").and_then(Value::as_str).unwrap_or("");
+            match action {
+                "board" => dispatch_tool("pctx_board", args, default_ws, rules_dir),
+                "task_update" => dispatch_tool("pctx_task_update", args, default_ws, rules_dir),
+                "remember" => dispatch_tool("pctx_remember", args, default_ws, rules_dir),
+                "brief" => {
+                    let ws = match require_valid_workspace(args) {
+                        Ok(p) => p,
+                        Err(msg) => return text_result(&msg),
+                    };
+                    let role = args.get("role").and_then(Value::as_str).unwrap_or("default");
+                    let budget = args.get("budget").and_then(Value::as_u64).unwrap_or(350) as usize;
+                    let vdir = resolve_vault_dir(None);
+                    let project = resolve_project(&vdir, &ws, args.get("project").and_then(Value::as_str));
+                    let graphify = resolve_project_graphify(&vdir, &project);
+                    match BrainStore::open_readonly(&ws).and_then(|s| {
+                        brief_for_role_with_graphify(s.conn(), &project, role, budget, graphify.as_ref())
+                    }) {
+                        Ok(out) => text_result(&out),
+                        Err(e) => text_result(&format!("error: {e}")),
+                    }
+                }
+                "checkpoint" => {
+                    let ws = match require_valid_workspace(args) {
+                        Ok(p) => p,
+                        Err(msg) => return text_result(&msg),
+                    };
+                    let role = args.get("role").and_then(Value::as_str).unwrap_or("default");
+                    let summary = args.get("summary").and_then(Value::as_str).unwrap_or("Checkpoint via MCP");
+                    let next_step = args.get("next_step").and_then(Value::as_str);
+                    let vdir = resolve_vault_dir(None);
+                    let project = resolve_project(&vdir, &ws, args.get("project").and_then(Value::as_str));
+                    match BrainStore::open(&ws).and_then(|mut s| {
+                        append_checkpoint_atomic(s.conn_mut(), &vdir, &project, role, summary, next_step)
+                    }) {
+                        Ok(path) => text_result(
+                            &json!({ "ok": true, "handoff_path": path.to_string_lossy() }).to_string(),
+                        ),
+                        Err(e) => text_result(&format!("error: {e}")),
+                    }
+                }
+                _ => text_result(&format!("error: unknown pctx_vault action '{action}'")),
+            }
+        }
+        "pctx_skill" => {
+            let action = args.get("action").and_then(Value::as_str).unwrap_or("");
+            match action {
+                "match" => dispatch_tool("pctx_skill_match", args, default_ws, rules_dir),
+                "get" => dispatch_tool("pctx_skill_get", args, default_ws, rules_dir),
+                _ => text_result(&format!("error: unknown pctx_skill action '{action}'")),
+            }
+        }
+        "pctx_log" => {
+            let action = args.get("action").and_then(Value::as_str).unwrap_or("");
+            let text = args.get("text").and_then(Value::as_str).unwrap_or("");
+            match action {
+                "fold" => {
+                    let passed = args.get("passed").and_then(Value::as_bool).unwrap_or(false);
+                    let max_lines = args.get("max_lines").and_then(Value::as_u64).unwrap_or(40) as usize;
+                    let folded = if passed {
+                        LogEntropyFolder::fold_build_log(0, text, true)
+                    } else {
+                        LogEntropyFolder::fold_repetitive_lines(text)
+                    };
+                    let lines: Vec<&str> = folded.lines().collect();
+                    if lines.len() > max_lines && max_lines >= 2 {
+                        let head = max_lines / 2;
+                        let tail = max_lines - head;
+                        let mut out = lines[..head].join("\n");
+                        out.push_str(&format!("\n[... omitted {} lines ...]\n", lines.len() - max_lines));
+                        out.push_str(&lines[lines.len() - tail..].join("\n"));
+                        text_result(&out)
+                    } else {
+                        text_result(&folded)
+                    }
+                }
+                "diff_summary" => {
+                    let mut files: Vec<String> = Vec::new();
+                    let mut added = 0usize;
+                    let mut removed = 0usize;
+                    for line in text.lines() {
+                        if let Some(rest) = line.strip_prefix("+++ b/") {
+                            files.push(rest.to_string());
+                        } else if line.starts_with('+') && !line.starts_with("+++") {
+                            added += 1;
+                        } else if line.starts_with('-') && !line.starts_with("---") {
+                            removed += 1;
+                        }
+                    }
+                    text_result(
+                        &json!({
+                            "files_changed": files.len(),
+                            "files": files,
+                            "lines_added": added,
+                            "lines_removed": removed
+                        })
+                        .to_string(),
+                    )
+                }
+                _ => text_result(&format!("error: unknown pctx_log action '{action}'")),
+            }
+        }
+        "pctx_policy" => {
+            let action = args.get("action").and_then(Value::as_str).unwrap_or("status");
+            let policy = Policy::load_for_workspace(&ws);
+            match action {
+                "status" => text_result(&serde_json::to_string_pretty(&policy).unwrap_or_default()),
+                "explain" => text_result(&policy.explain()),
+                _ => text_result(&format!("error: unknown pctx_policy action '{action}'")),
             }
         }
         _ => text_result("unknown tool"),
@@ -850,5 +1075,118 @@ mod tests {
                 "pctx_handoff must be present in {profile:?}"
             );
         }
+    }
+
+    #[test]
+    fn v4_profile_has_exactly_8_unique_tools_and_shrinks_schema_at_least_50_pct() {
+        assert_eq!(McpProfile::parse("v4"), McpProfile::V4);
+        let v4 = tool_schemas(McpProfile::V4);
+        let full = tool_schemas(McpProfile::Full);
+        let arr = v4.as_array().expect("v4 tool_schemas should be array");
+        assert_eq!(arr.len(), 8, "V4 profile must expose exactly 8 polymorphic tools");
+
+        let expected: std::collections::HashSet<&str> = [
+            "pctx_code",
+            "pctx_swarm",
+            "pctx_browser",
+            "pctx_vault",
+            "pctx_skill",
+            "pctx_handoff",
+            "pctx_log",
+            "pctx_policy",
+        ]
+        .into_iter()
+        .collect();
+        let mut seen = std::collections::HashSet::new();
+        for tool in arr {
+            let name = tool["name"].as_str().expect("tool must have name");
+            assert!(seen.insert(name), "duplicate tool '{name}' in V4");
+            assert!(expected.contains(name), "unexpected tool '{name}' in V4");
+        }
+        assert_eq!(seen.len(), 8);
+
+        let v4_bytes = serde_json::to_string(&v4).unwrap().len();
+        let full_bytes = serde_json::to_string(&full).unwrap().len();
+        let saved_pct = (1.0 - (v4_bytes as f64 / full_bytes as f64)) * 100.0;
+        println!("MCP schema bytes: V4={v4_bytes} B vs Full={full_bytes} B ({saved_pct:.1}% smaller)");
+        assert!(
+            v4_bytes * 2 <= full_bytes,
+            "expected V4 schema ({v4_bytes} B) to be >=50% smaller than Full ({full_bytes} B)"
+        );
+    }
+
+    #[test]
+    fn v4_dispatch_smoke_policy_log_browser_swarm_and_skeleton() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let ws = std::env::temp_dir().join(format!("pctx_v4_mcp_{nanos}"));
+        let rules = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../rules");
+        fs::create_dir_all(ws.join("src")).unwrap();
+        fs::write(ws.join("src/lib.rs"), "pub fn hello() -> i32 {\n    42\n}\n").unwrap();
+
+        let pol = dispatch_tool(
+            "pctx_policy",
+            &json!({ "action": "status", "workspace": ws.display().to_string() }),
+            &ws,
+            &rules,
+        );
+        let pol_json: Value =
+            serde_json::from_str(pol["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert!(pol_json.get("preset").is_some());
+
+        let pol_ex = dispatch_tool(
+            "pctx_policy",
+            &json!({ "action": "explain", "workspace": ws.display().to_string() }),
+            &ws,
+            &rules,
+        );
+        assert!(pol_ex["content"][0]["text"].as_str().unwrap().contains("preset"));
+
+        let diff = dispatch_tool(
+            "pctx_log",
+            &json!({
+                "action": "diff_summary",
+                "text": "+++ b/src/lib.rs\n+pub fn a() {}\n-pub fn b() {}\n"
+            }),
+            &ws,
+            &rules,
+        );
+        let diff_json: Value =
+            serde_json::from_str(diff["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(diff_json["files_changed"], 1);
+        assert_eq!(diff_json["lines_added"], 1);
+        assert_eq!(diff_json["lines_removed"], 1);
+
+        let br = dispatch_tool(
+            "pctx_browser",
+            &json!({ "action": "inspect", "url": "https://example.com" }),
+            &ws,
+            &rules,
+        );
+        let br_json: Value =
+            serde_json::from_str(br["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(br_json["ok"], true);
+
+        let sw = dispatch_tool(
+            "pctx_swarm",
+            &json!({ "action": "status", "workspace": ws.display().to_string() }),
+            &ws,
+            &rules,
+        );
+        let sw_json: Value =
+            serde_json::from_str(sw["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(sw_json["ok"], true);
+
+        let sk = dispatch_tool(
+            "pctx_code",
+            &json!({ "action": "skeleton", "path": "src/lib.rs", "workspace": ws.display().to_string() }),
+            &ws,
+            &rules,
+        );
+        assert!(sk["content"][0]["text"].as_str().unwrap().contains("hello"));
+
+        let _ = fs::remove_dir_all(&ws);
     }
 }

@@ -1016,11 +1016,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "pctx-browser"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tracing",
+]
+
+[[package]]
 name = "pctx-cli"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "pctx-browser",
  "pctx-core",
+ "pctx-sidecar",
  "serde_json",
  "tokio",
  "tracing-subscriber",
@@ -1061,6 +1073,16 @@ dependencies = [
  "tree-sitter-python",
  "tree-sitter-rust",
  "tree-sitter-typescript",
+]
+
+[[package]]
+name = "pctx-sidecar"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tracing",
 ]
 
 [[package]]

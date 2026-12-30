@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/pctx-core", "crates/pctx-cli"]
+members = ["crates/pctx-core", "crates/pctx-cli", "crates/pctx-browser", "crates/pctx-sidecar"]
 
 [workspace.package]
 version = "0.1.0"

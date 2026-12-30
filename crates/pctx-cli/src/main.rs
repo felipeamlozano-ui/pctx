@@ -13,9 +13,15 @@ use pctx_core::core::packer::log_fold::LogEntropyFolder;
 use pctx_core::brain::store::{format_recall_compact, BrainStore, RecallKind};
 use pctx_core::context::{
     compile_workspace_handoff, expand_file, load_profile, prepare, record_session_turn,
+    skeletonize_workspace_file,
+};
+use pctx_core::core::graph::{
+    query_workspace_callees, query_workspace_callers, query_workspace_impact,
+    query_workspace_tests_for,
 };
 use pctx_core::core::math::TurnTelemetry;
 use pctx_core::mcp::{run_stdio_server_with_profile, McpProfile};
+use pctx_core::policy::{Policy, PolicyPreset};
 use pctx_core::types::Ctx;
 use pctx_core::vault::ops::{append_checkpoint_atomic, brief_for_role_with_graphify, recall_vault};
 use pctx_core::vault::{resolve_project, resolve_project_graphify, resolve_vault_dir};
@@ -135,6 +141,52 @@ enum Command {
         last: usize,
         #[arg(long)]
         json: bool,
+    },
+    Probe {
+        #[arg(long)]
+        json: bool,
+    },
+    Graph {
+        #[command(subcommand)]
+        sub: GraphCommand,
+    },
+    Skeleton {
+        file: String,
+    },
+    Policy {
+        #[command(subcommand)]
+        sub: PolicyCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum GraphCommand {
+    Callers {
+        target: String,
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
+    Callees {
+        target: String,
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
+    Impact {
+        target: String,
+        #[arg(long, default_value_t = 3)]
+        depth: usize,
+    },
+    Tests {
+        target: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum PolicyCommand {
+    Status,
+    Explain,
+    SetPreset {
+        preset: String,
     },
 }
 
@@ -404,6 +456,107 @@ fn main() {
                 std::process::exit(1);
             }
         }
+        Command::Probe { json } => {
+            let rec = pctx_sidecar::probe::probe_system();
+            if json {
+                println!("{}", rec.to_json().expect("json"));
+            } else {
+                println!("profile        : {}", rec.profile);
+                println!("layer1_enabled : {}", rec.layer1_enabled);
+                println!("embedding      : {}", rec.embedding_model);
+                println!("reranker       : {}", rec.reranker_model);
+                println!(
+                    "slm            : {}",
+                    rec.slm_model.as_deref().unwrap_or("none")
+                );
+                println!("gpu_offload    : {}", rec.gpu_offload);
+                println!("est_ram_mb     : {}", rec.estimated_ram_mb);
+                println!("summary        : {}", rec.summary);
+            }
+        }
+        Command::Graph { sub } => match sub {
+            GraphCommand::Callers { target, limit } => {
+                match query_workspace_callers(&cli.workspace, &target, limit) {
+                    Ok(edges) => println!("{}", serde_json::to_string_pretty(&edges).expect("json")),
+                    Err(e) => {
+                        eprintln!("pctx graph callers error: {e}");
+                        std::process::exit(1);
+                    }
+                }
+            }
+            GraphCommand::Callees { target, limit } => {
+                match query_workspace_callees(&cli.workspace, &target, limit) {
+                    Ok(edges) => println!("{}", serde_json::to_string_pretty(&edges).expect("json")),
+                    Err(e) => {
+                        eprintln!("pctx graph callees error: {e}");
+                        std::process::exit(1);
+                    }
+                }
+            }
+            GraphCommand::Impact { target, depth } => {
+                match query_workspace_impact(&cli.workspace, &target, depth) {
+                    Ok(edges) => println!("{}", serde_json::to_string_pretty(&edges).expect("json")),
+                    Err(e) => {
+                        eprintln!("pctx graph impact error: {e}");
+                        std::process::exit(1);
+                    }
+                }
+            }
+            GraphCommand::Tests { target } => {
+                match query_workspace_tests_for(&cli.workspace, &target) {
+                    Ok(tests) => println!("{}", serde_json::to_string_pretty(&tests).expect("json")),
+                    Err(e) => {
+                        eprintln!("pctx graph tests error: {e}");
+                        std::process::exit(1);
+                    }
+                }
+            }
+        },
+        Command::Skeleton { file } => match skeletonize_workspace_file(&cli.workspace, &file) {
+            Ok(skel) => println!("{skel}"),
+            Err(e) => {
+                eprintln!("pctx skeleton error: {e}");
+                std::process::exit(1);
+            }
+        },
+        Command::Policy { sub } => match sub {
+            PolicyCommand::Status => {
+                let policy = Policy::load_for_workspace(&cli.workspace);
+                println!("{}", serde_json::to_string_pretty(&policy).expect("json"));
+            }
+            PolicyCommand::Explain => {
+                let policy = Policy::load_for_workspace(&cli.workspace);
+                println!("{}", policy.explain());
+            }
+            PolicyCommand::SetPreset { preset } => {
+                let parsed = match preset.trim().to_ascii_lowercase().as_str() {
+                    "observe" => PolicyPreset::Observe,
+                    "balanced" => PolicyPreset::Balanced,
+                    "economy" => PolicyPreset::Economy,
+                    "fortress" => PolicyPreset::Fortress,
+                    other => {
+                        eprintln!(
+                            "pctx policy error: unknown preset '{other}' (expected observe|balanced|economy|fortress)"
+                        );
+                        std::process::exit(1);
+                    }
+                };
+                let policy = Policy::for_preset(parsed);
+                match Policy::save_atomic(&cli.workspace, &policy) {
+                    Ok(path) => {
+                        println!(
+                            "policy preset '{}' saved to {}",
+                            parsed.as_str(),
+                            path.display()
+                        );
+                    }
+                    Err(e) => {
+                        eprintln!("pctx policy save error: {e}");
+                        std::process::exit(1);
+                    }
+                }
+            }
+        },
     }
 }
 
