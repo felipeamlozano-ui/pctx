@@ -815,12 +815,10 @@ pub fn dispatch_tool(name: &str, args: &Value, default_ws: &Path, rules_dir: &Pa
                         let status = item
                             .get("status")
                             .and_then(|v| serde_json::from_value::<TaskStatus>(v.clone()).ok())
-                            .unwrap_or_else(|| {
-                                if depends_on.is_empty() {
-                                    TaskStatus::Ready
-                                } else {
-                                    TaskStatus::Pending
-                                }
+                            .unwrap_or(if depends_on.is_empty() {
+                                TaskStatus::Ready
+                            } else {
+                                TaskStatus::Pending
                             });
                         let owner = item
                             .get("owner")
@@ -1234,10 +1232,11 @@ pub fn dispatch_tool(name: &str, args: &Value, default_ws: &Path, rules_dir: &Pa
                         .unwrap_or_default()
                         .as_secs() as i64;
                     match BrainStore::open(&ws).and_then(|s| {
-                        let row: std::result::Result<
-                            (String, String, String, String, i64, i64, Option<i64>),
-                            rusqlite::Error,
-                        > = s.conn().query_row(
+                        type BrowserRecipeRow =
+                            (String, String, String, String, i64, i64, Option<i64>);
+                        let row: std::result::Result<BrowserRecipeRow, rusqlite::Error> = s
+                            .conn()
+                            .query_row(
                             "SELECT name, url_pattern, steps_json, fallbacks_json, success_count, fail_count, last_used_at
                              FROM browser_recipes
                              WHERE name = ?1",

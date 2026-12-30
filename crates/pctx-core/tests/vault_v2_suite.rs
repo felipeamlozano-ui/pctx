@@ -146,7 +146,7 @@ fn migration_v1_to_v3_is_idempotent_and_fixes_symbols_au() {
     init_schema(&conn).unwrap();
 
     let ver: i32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-    assert_eq!(ver, 4);
+    assert_eq!(ver, 5);
 
     conn.execute(
         "UPDATE symbols_meta SET symbol_name = 'new_renamed_sym', signature = 'fn new_renamed_sym()', search_tokens = 'new_renamed_sym' WHERE id = 1",

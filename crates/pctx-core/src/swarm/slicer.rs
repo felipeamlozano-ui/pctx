@@ -253,7 +253,7 @@ pub fn slice_context(workspace: &Path, req: &SliceRequest) -> Result<SliceRespon
     }
 
     // Stage 4 (prep for strict budget): Fetch active delta facts from memory.redb.
-    let facts_byte_cap = (budget.saturating_mul(4) / 5).min(MAX_DELTA_FACT_BYTES).max(256);
+    let facts_byte_cap = (budget.saturating_mul(4) / 5).clamp(256, MAX_DELTA_FACT_BYTES);
     let (latest_seq, raw_facts) = mem_sync(
         workspace,
         req.worker_last_seq,
