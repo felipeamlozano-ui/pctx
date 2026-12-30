@@ -7,8 +7,18 @@ edition.workspace = true
 name = "pctx_browser"
 path = "src/lib.rs"
 
+[features]
+default = ["cdp-ws"]
+cdp-ws = ["dep:tokio-tungstenite", "dep:tokio", "dep:futures-util"]
+
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync"], optional = true }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"], optional = true }
+tokio-tungstenite = { version = "0.26", default-features = false, features = ["connect", "handshake"], optional = true }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "macros"] }

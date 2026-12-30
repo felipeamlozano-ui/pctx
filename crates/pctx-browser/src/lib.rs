@@ -4,9 +4,11 @@ pub mod pruner;
 pub mod recipes;
 pub mod runner;
 
+#[cfg(feature = "cdp-ws")]
+pub use cdp::WsCdpTransport;
 pub use cdp::{
-    discover_cdp_version_url, parse_version_response, CdpConfig, CdpError, CdpTransport,
-    CdpVersionInfo, MockCdpTransport, DEFAULT_CDP_URL,
+    discover_cdp_version_url, discover_ws_debugger_url, parse_version_response, CdpConfig,
+    CdpError, CdpTransport, CdpVersionInfo, MockCdpTransport, DEFAULT_CDP_URL,
 };
 pub use playbook::{HealedSelector, Playbook, PlaybookResult, PlaybookStep, SelectorTarget};
 pub use pruner::{
