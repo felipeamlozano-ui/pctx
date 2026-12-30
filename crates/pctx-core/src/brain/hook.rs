@@ -511,7 +511,7 @@ fn segment_has_limit(seg: &str) -> bool {
         .split(|c: char| c.is_whitespace() || c == '|')
         .filter(|w| !w.is_empty())
         .collect();
-    let has_word = |target: &str| words.iter().any(|&w| w == target);
+    let has_word = |target: &str| words.contains(&target);
     let has_prefix_flag = |flag: &str| {
         words
             .iter()
@@ -528,10 +528,22 @@ fn segment_has_limit(seg: &str) -> bool {
         || has_word("fold-log")
         || has_word("out-file")
         || has_word("set-content")
+        || has_pipe_cmd(&unquoted, &["head", "tail", "wc"])
     {
         return true;
     }
     has_word("select-object") && (has_word("-first") || has_word("-last"))
+}
+
+fn has_pipe_cmd(unquoted_lower: &str, cmds: &[&str]) -> bool {
+    unquoted_lower
+        .split('|')
+        .skip(1)
+        .filter_map(|stage| stage.split_whitespace().next())
+        .any(|first| {
+            let base = first.rsplit(['\\', '/']).next().unwrap_or(first);
+            cmds.contains(&base)
+        })
 }
 
 fn is_git_exe(tok: &str) -> bool {
@@ -991,7 +1003,7 @@ pub fn evaluate_browser_guard(stdin_json: &Value, max_script_bytes: usize) -> Op
                 return Some(json!({
                     "decision": "deny",
                     "reason": format!(
-                        "Blocked oversized evaluate_script ({} bytes > {} cap). Save the script locally and run it via HTTP /exec (e.g. colab_exec.py) instead of injecting code through the browser.",
+                        "Blocked oversized evaluate_script ({} bytes > {} cap). Save the script locally and run the script outside the browser instead of injecting code through the browser.",
                         script.len(),
                         max_script_bytes
                     )
@@ -1070,6 +1082,46 @@ pub fn evaluate_browser_guard(stdin_json: &Value, max_script_bytes: usize) -> Op
     None
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShellFlavor {
+    PowerShell,
+    Posix,
+}
+
+fn detect_shell_flavor(stdin_json: &Value, input: &Value, cmd: &str) -> ShellFlavor {
+    let shell_hint = input
+        .get("shell")
+        .or_else(|| input.get("Shell"))
+        .or_else(|| stdin_json.get("shell"))
+        .or_else(|| stdin_json.get("Shell"))
+        .and_then(Value::as_str);
+    if let Some(s) = shell_hint {
+        let low = s.to_ascii_lowercase();
+        if low.contains("pwsh") || low.contains("powershell") {
+            return ShellFlavor::PowerShell;
+        }
+        if low.contains("bash") || low.contains("zsh") || low.contains("sh") {
+            return ShellFlavor::Posix;
+        }
+    }
+
+    let low_cmd = cmd.to_ascii_lowercase();
+    let trimmed = low_cmd.trim_start();
+    if trimmed.starts_with("get-content")
+        || trimmed.starts_with("gc ")
+        || low_cmd.contains("select-object")
+        || low_cmd.contains("-totalcount")
+    {
+        return ShellFlavor::PowerShell;
+    }
+
+    if cfg!(windows) {
+        ShellFlavor::PowerShell
+    } else {
+        ShellFlavor::Posix
+    }
+}
+
 /// Evaluates a PreToolUse `run_command` payload per segment and blocks common unbounded stdout dumps.
 pub fn evaluate_cmd_guard(stdin_json: &Value) -> Option<Value> {
     let input = extract_tool_args(stdin_json);
@@ -1077,6 +1129,7 @@ pub fn evaluate_cmd_guard(stdin_json: &Value) -> Option<Value> {
         .get("CommandLine")
         .or_else(|| input.get("command"))
         .and_then(Value::as_str)?;
+    let flavor = detect_shell_flavor(stdin_json, input, cmd);
 
     for seg in split_shell_segments(cmd) {
         if segment_has_limit(&seg) {
@@ -1089,9 +1142,17 @@ pub fn evaluate_cmd_guard(stdin_json: &Value) -> Option<Value> {
                 if matches!(first_low.as_str(), "get-content" | "gc" | "cat" | "type")
                     && tokens.len() >= 2
                 {
+                    let reason = match flavor {
+                        ShellFlavor::PowerShell => {
+                            "Blocked unbounded file dump. Add -TotalCount 80, -Tail 80, or pipe to Select-Object -First 50 (or use read_file with StartLine/EndLine)."
+                        }
+                        ShellFlavor::Posix => {
+                            "Blocked unbounded file dump. Pipe to `head -n 80` or `tail -n 80` (or use read_file with StartLine/EndLine)."
+                        }
+                    };
                     return Some(json!({
                         "decision": "deny",
-                        "reason": "Blocked unbounded Get-Content. Add -TotalCount 80, -Tail 80, or pipe to Select-Object -First 50 (or use read_file with StartLine/EndLine)."
+                        "reason": reason
                     }));
                 }
             }
@@ -1103,9 +1164,17 @@ pub fn evaluate_cmd_guard(stdin_json: &Value) -> Option<Value> {
             }));
         }
         if is_unbounded_git_show_segment(&tokens) {
+            let reason = match flavor {
+                ShellFlavor::PowerShell => {
+                    "Blocked unbounded git show <rev>:<path>. Pipe to `Select-Object -First 120`, redirect to a temp file and use read_file(StartLine,EndLine), or pass `--stat`."
+                }
+                ShellFlavor::Posix => {
+                    "Blocked unbounded git show <rev>:<path>. Pipe to `head -n 120`, redirect to a temp file and use read_file(StartLine,EndLine), or pass `--stat`."
+                }
+            };
             return Some(json!({
                 "decision": "deny",
-                "reason": "Blocked unbounded git show <rev>:<path>. Pipe to `Select-Object -First 120`, redirect to a temp file and use read_file(StartLine,EndLine), or pass `--stat`."
+                "reason": reason
             }));
         }
     }
@@ -1221,7 +1290,7 @@ pub fn record_session_telemetry(
     Ok(())
 }
 
-fn extract_tool_args<'a>(val: &'a Value) -> &'a Value {
+fn extract_tool_args(val: &Value) -> &Value {
     val.get("toolCall")
         .and_then(|tc| tc.get("args"))
         .or_else(|| val.get("tool_input"))
@@ -1261,5 +1330,95 @@ fn extract_files_from_hook_json(val: &Value, out: &mut Vec<PathBuf>) {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cmd_guard_emits_shell_appropriate_hints() {
+        let ps_dump = evaluate_cmd_guard(&json!({
+            "shell": "pwsh",
+            "toolCall": { "name": "run_command", "args": { "CommandLine": "cat foo.log" } }
+        }))
+        .unwrap();
+        let ps_reason = ps_dump["reason"].as_str().unwrap();
+        assert_eq!(ps_dump["decision"], "deny");
+        assert!(ps_reason.contains("-TotalCount 80"));
+        assert!(ps_reason.contains("Select-Object -First 50"));
+
+        let posix_dump = evaluate_cmd_guard(&json!({
+            "shell": "bash",
+            "toolCall": { "name": "run_command", "args": { "CommandLine": "cat foo.log" } }
+        }))
+        .unwrap();
+        let posix_reason = posix_dump["reason"].as_str().unwrap();
+        assert_eq!(posix_dump["decision"], "deny");
+        assert!(posix_reason.contains("head -n 80"));
+        assert!(posix_reason.contains("tail -n 80"));
+
+        let ps_show = evaluate_cmd_guard(&json!({
+            "toolCall": {
+                "name": "run_command",
+                "args": { "shell": "powershell", "CommandLine": "git show HEAD:src/main.rs" }
+            }
+        }))
+        .unwrap();
+        assert!(ps_show["reason"]
+            .as_str()
+            .unwrap()
+            .contains("Select-Object -First 120"));
+
+        let posix_show = evaluate_cmd_guard(&json!({
+            "toolCall": {
+                "name": "run_command",
+                "args": { "shell": "zsh", "CommandLine": "git show HEAD:src/main.rs" }
+            }
+        }))
+        .unwrap();
+        assert!(posix_show["reason"]
+            .as_str()
+            .unwrap()
+            .contains("head -n 120"));
+
+        // Implicit PowerShell cmdlet gets PowerShell hints even without shell field
+        let implicit_ps = evaluate_cmd_guard(&json!({
+            "toolCall": { "name": "run_command", "args": { "CommandLine": "Get-Content foo.log" } }
+        }))
+        .unwrap();
+        assert!(implicit_ps["reason"]
+            .as_str()
+            .unwrap()
+            .contains("-TotalCount 80"));
+
+        // POSIX pipe limiters are accepted
+        assert!(evaluate_cmd_guard(&json!({
+            "toolCall": { "name": "run_command", "args": { "CommandLine": "cat foo.log | head -n 80" } }
+        }))
+        .is_none());
+        assert!(evaluate_cmd_guard(&json!({
+            "toolCall": { "name": "run_command", "args": { "CommandLine": "git show HEAD:src/main.rs | tail -n 40" } }
+        }))
+        .is_none());
+    }
+
+    #[test]
+    fn browser_guard_reason_is_generic() {
+        let big_script = "a".repeat(500);
+        let deny = evaluate_browser_guard(
+            &json!({
+                "toolCall": {
+                    "name": "mcp_chrome_devtools_evaluate_script",
+                    "args": { "function": big_script }
+                }
+            }),
+            100,
+        )
+        .unwrap();
+        let reason = deny["reason"].as_str().unwrap();
+        assert!(!reason.contains("colab_exec.py"));
+        assert!(reason.contains("outside the browser"));
     }
 }
