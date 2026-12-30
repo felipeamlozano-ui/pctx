@@ -74,6 +74,12 @@ if (Test-Path $DesktopSrc) {
     }
     Write-Host "[pctx v4] Control Center instalado em $DesktopDest" -ForegroundColor Green
 
+    $WebView2Dll = Join-Path (Split-Path $DesktopSrc -Parent) "WebView2Loader.dll"
+    if (Test-Path $WebView2Dll) {
+        Copy-Item -Force $WebView2Dll (Join-Path $BinDir "WebView2Loader.dll")
+        Write-Host "[pctx v4] WebView2Loader.dll copiado para $BinDir" -ForegroundColor Green
+    }
+
     $WshShell = New-Object -ComObject WScript.Shell
     $DesktopLnk = Join-Path ([Environment]::GetFolderPath("Desktop")) "pctx Control Center.lnk"
     $StartMenuDir = [Environment]::GetFolderPath("StartMenu")
