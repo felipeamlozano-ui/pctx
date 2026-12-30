@@ -271,7 +271,8 @@ fn update_tray_status(
 }
 
 fn format_preset_label(preset: &str) -> String {
-    let display = match preset.to_ascii_lowercase().as_str() {
+    let lower = preset.to_ascii_lowercase();
+    let display = match lower.as_str() {
         "observe" => "Observe",
         "balanced" => "Balanced",
         "economy" => "Economy",
