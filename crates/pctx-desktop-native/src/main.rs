@@ -5,17 +5,16 @@ mod charts;
 mod theme;
 
 use api::{AppSnapshot, BenchSnapshot};
-use charts::{area_line_chart, compare_bars, glass_meter, health_ring};
-use eframe::egui::{self, CornerRadius, Margin, Rect, RichText, Sense, Stroke, StrokeKind, Vec2};
+use charts::{area_line_chart, health_ring, metric_bar_row};
+use eframe::egui::{self, CornerRadius, Margin, Rect, RichText, Stroke, TextureHandle, Vec2};
 use std::collections::VecDeque;
 use std::process::Child;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
 use theme::{
-    glass_button, glass_card, glass_panel, install_theme, paint_wallpaper, rgba, seg_tab,
-    status_pill, GlassAssets, ACCENT_AMBER, ACCENT_BLUE, ACCENT_CYAN, ACCENT_EMERALD,
-    ACCENT_INDIGO, ACCENT_ROSE, ACCENT_RUST, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+    card, install_theme, ios_toggle, load_brand_icon, paint_backdrop, pill_button, row_divider,
+    seg_tab, segmented_bar, status_pill, Palette,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,7 +45,8 @@ enum WorkerCmd {
 
 struct PctxApp {
     tab: Tab,
-    assets: GlassAssets,
+    dark_mode: bool,
+    brand_icon: TextureHandle,
     snap: AppSnapshot,
     health_history: VecDeque<f32>,
     bench: Option<BenchSnapshot>,
@@ -61,8 +61,9 @@ struct PctxApp {
 
 impl PctxApp {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        install_theme(&cc.egui_ctx);
-        let assets = GlassAssets::load(&cc.egui_ctx);
+        let dark_mode = false; // Light mode default matching LanAPP
+        install_theme(&cc.egui_ctx, &Palette::light());
+        let brand_icon = load_brand_icon(&cc.egui_ctx);
 
         let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerCmd>();
         let (evt_tx, evt_rx) = mpsc::channel::<WorkerEvent>();
@@ -188,7 +189,8 @@ impl PctxApp {
 
         Self {
             tab: Tab::Health,
-            assets,
+            dark_mode,
+            brand_icon,
             snap: AppSnapshot::default(),
             health_history: VecDeque::with_capacity(32),
             bench: None,
@@ -199,6 +201,14 @@ impl PctxApp {
             cmd_tx,
             evt_rx,
             daemon_child,
+        }
+    }
+
+    fn palette(&self) -> Palette {
+        if self.dark_mode {
+            Palette::dark()
+        } else {
+            Palette::light()
         }
     }
 
@@ -243,130 +253,118 @@ impl PctxApp {
         }
     }
 
-    fn render_topbar(&mut self, ui: &mut egui::Ui, full_rect: Rect) {
-        glass_panel(
-            ui,
-            full_rect,
-            &self.assets,
-            24,
-            Margin::symmetric(14, 8),
-            92,
-            None,
-            |ui| {
-                ui.horizontal(|ui| {
-                    // Render the actual new macOS Tahoe / iOS 26 Liquid Glass icon
-                    ui.add(
-                        egui::Image::new(&self.assets.brand_icon)
-                            .fit_to_exact_size(Vec2::splat(30.0)),
-                    );
-                    ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 0.0;
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 4.0;
-                            ui.label(
-                                RichText::new("pctx")
-                                    .size(14.5)
-                                    .strong()
-                                    .color(TEXT_PRIMARY),
-                            );
-                            ui.label(RichText::new("v4").size(10.5).strong().color(ACCENT_RUST));
-                        });
-                        ui.label(
-                            RichText::new("Control Center")
-                                .size(9.8)
-                                .color(TEXT_MUTED),
-                        );
-                    });
-
-                    ui.add_space(12.0);
-
-                    // iOS floating capsule tab switcher
-                    egui::Frame::new()
-                        .fill(rgba(255, 255, 255, 14))
-                        .stroke(Stroke::new(1.0_f32, rgba(255, 255, 255, 34)))
-                        .corner_radius(CornerRadius::same(18))
-                        .inner_margin(Margin::same(3))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 2.0;
-                                if seg_tab(ui, "Saúde", self.tab == Tab::Health).clicked() {
-                                    self.tab = Tab::Health;
-                                }
-                                if seg_tab(ui, "Política", self.tab == Tab::Policy).clicked() {
-                                    self.tab = Tab::Policy;
-                                }
-                                if seg_tab(ui, "Modelos", self.tab == Tab::Models).clicked() {
-                                    self.tab = Tab::Models;
-                                }
-                                if seg_tab(ui, "Swarm", self.tab == Tab::Swarm).clicked() {
-                                    self.tab = Tab::Swarm;
-                                }
-                            });
-                        });
-
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 7.0;
-
-                        if self.snap.online {
-                            status_pill(ui, "Online", ACCENT_EMERALD);
-                        } else {
-                            if glass_button(ui, "Iniciar", Some(ACCENT_AMBER)).clicked() {
-                                let _ = self.cmd_tx.send(WorkerCmd::StartDaemon);
-                            }
-                            status_pill(ui, "Offline", ACCENT_AMBER);
-                        }
-
-                        if glass_button(ui, "+", None).clicked() {
-                            self.show_add_ws = !self.show_add_ws;
-                        }
-
-                        let current_name = self
-                            .snap
-                            .workspaces
-                            .iter()
-                            .find(|w| w.path == self.snap.workspace)
-                            .map(|w| w.name.clone())
-                            .unwrap_or_else(|| {
-                                if self.snap.workspace.is_empty() {
-                                    "workspace".to_string()
-                                } else {
-                                    short_folder_name(&self.snap.workspace)
-                                }
-                            });
-
-                        egui::ComboBox::from_id_salt("ws_combo")
-                            .selected_text(RichText::new(current_name).size(11.6).color(TEXT_PRIMARY))
-                            .width(126.0)
-                            .show_ui(ui, |ui| {
-                                for w in &self.snap.workspaces {
-                                    let selected = w.path == self.snap.workspace;
-                                    if ui.selectable_label(selected, &w.name).clicked() {
-                                        let _ = self
-                                            .cmd_tx
-                                            .send(WorkerCmd::SelectWorkspace(w.path.clone()));
-                                    }
-                                }
-                            });
-                    });
+    fn render_topbar(&mut self, ctx: &egui::Context, ui: &mut egui::Ui, pal: &Palette) {
+        card(ui, pal, 18, Margin::symmetric(14, 9), |ui| {
+            ui.horizontal(|ui| {
+                // Brand (matches LanAPP left cluster)
+                ui.add(
+                    egui::Image::new(&self.brand_icon)
+                        .fit_to_exact_size(Vec2::splat(32.0)),
+                );
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    ui.label(RichText::new("pctx v4").size(14.5).strong().color(pal.text));
+                    ui.label(RichText::new("Control Center").size(10.5).color(pal.muted));
                 });
-            },
-        );
+
+                ui.add_space(18.0);
+
+                // Segmented navigation (matches LanAPP center pill track)
+                egui::Frame::new()
+                    .fill(pal.seg_track)
+                    .stroke(Stroke::new(1.0_f32, pal.border))
+                    .corner_radius(CornerRadius::same(13))
+                    .inner_margin(Margin::same(3))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 2.0;
+                            if seg_tab(ui, "Saúde", self.tab == Tab::Health, pal).clicked() {
+                                self.tab = Tab::Health;
+                            }
+                            if seg_tab(ui, "Política", self.tab == Tab::Policy, pal).clicked() {
+                                self.tab = Tab::Policy;
+                            }
+                            if seg_tab(ui, "Modelos", self.tab == Tab::Models, pal).clicked() {
+                                self.tab = Tab::Models;
+                            }
+                            if seg_tab(ui, "Swarm", self.tab == Tab::Swarm, pal).clicked() {
+                                self.tab = Tab::Swarm;
+                            }
+                        });
+                    });
+
+                // Right action pills (matches LanAPP right cluster)
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+
+                    let theme_lbl = if self.dark_mode { "Claro" } else { "Escuro" };
+                    if pill_button(ui, theme_lbl, None, pal).clicked() {
+                        self.dark_mode = !self.dark_mode;
+                        let new_pal = self.palette();
+                        install_theme(ctx, &new_pal);
+                    }
+
+                    if self.snap.online {
+                        status_pill(ui, "Online", pal.accent_green, pal);
+                    } else {
+                        if pill_button(ui, "Iniciar", Some(pal.accent_amber), pal).clicked() {
+                            let _ = self.cmd_tx.send(WorkerCmd::StartDaemon);
+                        }
+                        status_pill(ui, "Offline", pal.accent_amber, pal);
+                    }
+
+                    if pill_button(ui, "+", None, pal).clicked() {
+                        self.show_add_ws = !self.show_add_ws;
+                    }
+
+                    let current_name = self
+                        .snap
+                        .workspaces
+                        .iter()
+                        .find(|w| w.path == self.snap.workspace)
+                        .map(|w| w.name.clone())
+                        .unwrap_or_else(|| {
+                            if self.snap.workspace.is_empty() {
+                                "workspace".to_string()
+                            } else {
+                                short_folder_name(&self.snap.workspace)
+                            }
+                        });
+
+                    egui::ComboBox::from_id_salt("ws_combo")
+                        .selected_text(RichText::new(current_name).size(12.0).color(pal.text))
+                        .width(120.0)
+                        .show_ui(ui, |ui| {
+                            for w in &self.snap.workspaces {
+                                let selected = w.path == self.snap.workspace;
+                                if ui
+                                    .selectable_label(
+                                        selected,
+                                        RichText::new(&w.name).color(pal.text),
+                                    )
+                                    .clicked()
+                                {
+                                    let _ = self
+                                        .cmd_tx
+                                        .send(WorkerCmd::SelectWorkspace(w.path.clone()));
+                                }
+                            }
+                        });
+                });
+            });
+        });
 
         if self.show_add_ws {
             ui.add_space(6.0);
-            glass_card(ui, full_rect, &self.assets, |ui| {
+            card(ui, pal, 16, Margin::symmetric(16, 12), |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new("Pasta do projeto:")
-                            .size(11.8)
-                            .color(TEXT_SECONDARY),
-                    );
+                    ui.label(RichText::new("Pasta do projeto:").size(12.5).color(pal.muted));
                     ui.add(
                         egui::TextEdit::singleline(&mut self.new_ws_path)
                             .hint_text(r"C:\caminho\do\projeto")
                             .desired_width(480.0),
                     );
-                    if glass_button(ui, "Usar", Some(ACCENT_EMERALD)).clicked()
+                    if pill_button(ui, "Usar", Some(pal.accent_green), pal).clicked()
                         && !self.new_ws_path.trim().is_empty()
                     {
                         let p = self.new_ws_path.trim().to_string();
@@ -374,7 +372,7 @@ impl PctxApp {
                         self.show_add_ws = false;
                         let _ = self.cmd_tx.send(WorkerCmd::SelectWorkspace(p));
                     }
-                    if glass_button(ui, "Fechar", None).clicked() {
+                    if pill_button(ui, "Fechar", None, pal).clicked() {
                         self.show_add_ws = false;
                     }
                 });
@@ -382,22 +380,22 @@ impl PctxApp {
         }
     }
 
-    fn render_health_tab(&mut self, ui: &mut egui::Ui, full_rect: Rect) {
+    fn render_health_tab(&mut self, ui: &mut egui::Ui, pal: &Palette) {
         let s = &self.snap;
         let health_pct = (s.health_score * 100.0).round() as u32;
         let ring_color = if !s.online {
-            ACCENT_AMBER
+            pal.accent_amber
         } else if health_pct >= 70 {
-            ACCENT_EMERALD
+            pal.accent_green
         } else if health_pct >= 55 {
-            ACCENT_AMBER
+            pal.accent_amber
         } else {
-            ACCENT_ROSE
+            pal.accent_red
         };
 
-        // Top hero row: Frosted Apple widget ring + luminous 2D curve
+        // Top row: 2 equal full-width cards (NO empty gap!)
         ui.columns(2, |cols| {
-            glass_card(&mut cols[0], full_rect, &self.assets, |ui| {
+            card(&mut cols[0], pal, 18, Margin::same(18), |ui| {
                 ui.horizontal(|ui| {
                     let center = if s.online {
                         format!("{health_pct}%")
@@ -411,20 +409,21 @@ impl PctxApp {
                     };
                     health_ring(
                         ui,
-                        136.0,
+                        130.0,
                         if s.online { s.health_score } else { 0.0 },
                         &center,
                         &sub,
                         ring_color,
+                        pal,
                     );
-                    ui.add_space(14.0);
+                    ui.add_space(16.0);
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 6.0;
                         ui.label(
                             RichText::new("Saúde da Sessão")
                                 .size(15.0)
                                 .strong()
-                                .color(TEXT_PRIMARY),
+                                .color(pal.text),
                         );
                         ui.label(
                             RichText::new(if s.online {
@@ -433,308 +432,241 @@ impl PctxApp {
                                     s.current_turn, s.remaining_turns
                                 )
                             } else {
-                                "Conectando ao daemon...".to_string()
+                                "Aguardando daemon...".to_string()
                             })
-                            .size(11.4)
-                            .color(TEXT_SECONDARY),
+                            .size(11.8)
+                            .color(pal.muted),
                         );
                         ui.add_space(4.0);
-                        metric_row(
-                            "Economia",
-                            &format!("{:.1}%", s.tokens_saved_pct),
-                            ACCENT_EMERALD,
+                        metric_kv(ui, "Economia", &format!("{:.1}%", s.tokens_saved_pct), pal.accent_green, pal);
+                        metric_kv(ui, "Execuções", &format!("{}", s.runs_count), pal.text, pal);
+                        metric_kv(
                             ui,
-                        );
-                        metric_row("Execuções", &format!("{}", s.runs_count), TEXT_PRIMARY, ui);
-                        metric_row(
-                            "Ação",
+                            "Recomendação",
                             if s.online { &s.action_label } else { "—" },
-                            ACCENT_CYAN,
-                            ui,
+                            pal.accent_blue,
+                            pal,
                         );
                     });
                 });
             });
 
-            glass_card(&mut cols[1], full_rect, &self.assets, |ui| {
+            card(&mut cols[1], pal, 18, Margin::same(18), |ui| {
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new("Histórico N* (tempo real)")
-                            .size(14.0)
+                            .size(14.5)
                             .strong()
-                            .color(TEXT_PRIMARY),
+                            .color(pal.text),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(RichText::new("3s / amostra").size(10.5).color(TEXT_MUTED));
+                        ui.label(RichText::new("3s / amostra").size(11.0).color(pal.muted));
                     });
                 });
                 let vals: Vec<f32> = self.health_history.iter().copied().collect();
-                area_line_chart(ui, &vals, 110.0, ACCENT_BLUE, "%");
+                area_line_chart(ui, &vals, 102.0, pal.accent_blue, "%", pal);
             });
         });
 
-        // Middle row: Floating Liquid Glass preset pills + quick controls
-        glass_card(ui, full_rect, &self.assets, |ui| {
+        // Main LanAPP-style unified settings card
+        card(ui, pal, 18, Margin::same(18), |ui| {
+            // Preset segmented bar
             ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("Preset de Política")
-                        .size(13.8)
-                        .strong()
-                        .color(TEXT_PRIMARY),
-                );
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 1.0;
+                    ui.label(
+                        RichText::new("Preset de Política")
+                            .size(13.5)
+                            .strong()
+                            .color(pal.text),
+                    );
+                    ui.label(
+                        RichText::new("Comportamento automático aplicado em .pctx/policy.toml")
+                            .size(11.2)
+                            .color(pal.muted),
+                    );
+                });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    let kill_label = if s.paused {
-                        "Retomar Guards"
-                    } else {
-                        "Pausar Guards"
-                    };
-                    let kill_col = if s.paused {
-                        ACCENT_EMERALD
-                    } else {
-                        ACCENT_ROSE
-                    };
-                    if glass_button(ui, kill_label, Some(kill_col)).clicked() {
-                        let _ = self.cmd_tx.send(WorkerCmd::KillSwitch(!s.paused));
-                    }
-                    if glass_button(ui, "Handoff", Some(ACCENT_RUST)).clicked() {
+                    if pill_button(ui, "Handoff", Some(pal.accent_rust), pal).clicked() {
                         let _ = self.cmd_tx.send(WorkerCmd::Handoff);
                     }
-                    if glass_button(ui, "Atualizar", None).clicked() {
+                    if pill_button(ui, "Atualizar", None, pal).clicked() {
                         let _ = self.cmd_tx.send(WorkerCmd::Refresh);
                     }
                 });
             });
-            ui.add_space(2.0);
-            ui.columns(4, |cols| {
-                let presets = [
-                    ("observe", "Observe", "Só telemetria"),
-                    ("balanced", "Balanced", "Log fold + secrets"),
-                    ("economy", "Economy", "AST + guards"),
-                    ("fortress", "Fortress", "Máxima proteção"),
-                ];
-                for (i, (id, label, desc)) in presets.iter().enumerate() {
-                    let active = s.preset.eq_ignore_ascii_case(id);
-                    let fill = if active {
-                        rgba(249, 115, 22, 46)
-                    } else {
-                        rgba(255, 255, 255, 14)
-                    };
-                    let stroke = if active {
-                        Stroke::new(1.2_f32, rgba(249, 115, 22, 190))
-                    } else {
-                        Stroke::new(1.0_f32, rgba(255, 255, 255, 36))
-                    };
-                    let inner = egui::Frame::new()
-                        .fill(fill)
-                        .stroke(stroke)
-                        .corner_radius(CornerRadius::same(16))
-                        .inner_margin(Margin::symmetric(13, 10))
-                        .show(&mut cols[i], |ui| {
-                            ui.set_min_width(ui.available_width());
-                            ui.vertical(|ui| {
-                                ui.spacing_mut().item_spacing.y = 2.0;
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        RichText::new(*label)
-                                            .size(13.0)
-                                            .strong()
-                                            .color(TEXT_PRIMARY),
-                                    );
-                                    if active {
-                                        ui.with_layout(
-                                            egui::Layout::right_to_left(egui::Align::Center),
-                                            |ui| {
-                                                ui.label(
-                                                    RichText::new("●")
-                                                        .size(9.0)
-                                                        .color(ACCENT_RUST),
-                                                );
-                                            },
-                                        );
-                                    }
-                                });
-                                ui.label(
-                                    RichText::new(*desc)
-                                        .size(10.8)
-                                        .color(TEXT_SECONDARY),
-                                );
-                            });
-                        });
-                    let r = inner.response.rect;
-                    if active {
-                        cols[i].painter().rect_stroke(
-                            r,
-                            CornerRadius::same(16),
-                            Stroke::new(1.0_f32, rgba(255, 255, 255, 65)),
-                            StrokeKind::Inside,
-                        );
-                    }
-                    if inner.response.interact(Sense::click()).clicked() {
-                        let _ = self.cmd_tx.send(WorkerCmd::SetPreset((*id).to_string()));
-                    }
-                }
-            });
-        });
+            ui.add_space(4.0);
+            let preset_opts = [
+                ("Observe", "observe"),
+                ("Balanced", "balanced"),
+                ("Economy", "economy"),
+                ("Fortress", "fortress"),
+            ];
+            let active_idx = preset_opts
+                .iter()
+                .position(|(_, id)| s.preset.eq_ignore_ascii_case(id));
+            if let Some(idx) = segmented_bar(ui, preset_opts, active_idx, pal) {
+                let _ = self
+                    .cmd_tx
+                    .send(WorkerCmd::SetPreset(preset_opts[idx].1.to_string()));
+            }
 
-        // Bottom row: Dotted iOS 26 liquid glass capsule meters
-        ui.columns(2, |cols| {
-            glass_card(&mut cols[0], full_rect, &self.assets, |ui| {
-                ui.label(
-                    RichText::new("Sinais de Degradação")
-                        .size(13.2)
-                        .strong()
-                        .color(TEXT_PRIMARY),
-                );
-                ui.add_space(2.0);
-                glass_meter(
-                    ui,
-                    "Saturação",
-                    &format!("{:.2}%", s.p_tok * 100.0),
-                    s.p_tok,
-                    ACCENT_CYAN,
-                );
-                glass_meter(
-                    ui,
-                    "Risco",
-                    &format!("{:.3}%", s.risk_h * 100.0),
-                    s.risk_h,
-                    ACCENT_EMERALD,
-                );
-                glass_meter(
-                    ui,
-                    "Drift",
-                    &format!("{:.3}", s.d_drift),
-                    s.d_drift,
-                    ACCENT_INDIGO,
-                );
-            });
+            ui.add_space(6.0);
+            row_divider(ui, pal);
+            ui.add_space(4.0);
 
-            glass_card(&mut cols[1], full_rect, &self.assets, |ui| {
-                ui.label(
-                    RichText::new("Compressão & Contexto")
-                        .size(13.2)
-                        .strong()
-                        .color(TEXT_PRIMARY),
-                );
-                ui.add_space(2.0);
-                let saved_bytes = s.total_repo_bytes.saturating_sub(s.total_sent_bytes);
-                let saved_ratio = if s.total_repo_bytes > 0 {
-                    saved_bytes as f32 / s.total_repo_bytes as f32
-                } else {
-                    0.0
-                };
-                let sent_ratio = if s.total_repo_bytes > 0 {
-                    s.total_sent_bytes as f32 / s.total_repo_bytes as f32
-                } else {
-                    0.0
-                };
-                glass_meter(
-                    ui,
-                    "Economizado",
-                    &fmt_bytes(saved_bytes),
-                    saved_ratio,
-                    ACCENT_EMERALD,
-                );
-                glass_meter(
-                    ui,
-                    "Enviado",
-                    &fmt_bytes(s.total_sent_bytes),
-                    sent_ratio,
-                    ACCENT_RUST,
-                );
-                glass_meter(
-                    ui,
-                    "Guards",
-                    if s.paused { "Pausado" } else { "Ativo" },
-                    if s.paused { 0.12 } else { 1.0 },
-                    if s.paused { ACCENT_ROSE } else { ACCENT_EMERALD },
-                );
+            metric_bar_row(
+                ui,
+                "Saturação de Contexto (p_tok)",
+                "Percentual do orçamento de tokens ocupado na sessão atual",
+                &format!("{:.2}%", s.p_tok * 100.0),
+                s.p_tok,
+                pal.accent_blue,
+                pal,
+            );
+            row_divider(ui, pal);
+            metric_bar_row(
+                ui,
+                "Risco de Degradação (risk_h)",
+                "Probabilidade estimada de perda de qualidade por tamanho",
+                &format!("{:.3}%", s.risk_h * 100.0),
+                s.risk_h,
+                pal.accent_green,
+                pal,
+            );
+            row_divider(ui, pal);
+            metric_bar_row(
+                ui,
+                "Drift Semântico (d_drift)",
+                "Desvio de foco em relação ao objetivo original",
+                &format!("{:.3}", s.d_drift),
+                s.d_drift,
+                pal.accent_indigo,
+                pal,
+            );
+            row_divider(ui, pal);
+
+            let saved_bytes = s.total_repo_bytes.saturating_sub(s.total_sent_bytes);
+            let saved_ratio = if s.total_repo_bytes > 0 {
+                saved_bytes as f32 / s.total_repo_bytes as f32
+            } else {
+                0.0
+            };
+            metric_bar_row(
+                ui,
+                "Economia de Contexto",
+                &format!(
+                    "{} economizados · {} enviados ao modelo",
+                    fmt_bytes(saved_bytes),
+                    fmt_bytes(s.total_sent_bytes)
+                ),
+                &format!("{:.1}%", s.tokens_saved_pct),
+                saved_ratio,
+                pal.accent_rust,
+                pal,
+            );
+            row_divider(ui, pal);
+
+            // Real Apple-style green toggle switch for Guards!
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 1.0;
+                    ui.label(
+                        RichText::new("Guards em tempo real")
+                            .size(12.8)
+                            .strong()
+                            .color(pal.text),
+                    );
+                    ui.label(
+                        RichText::new("Protege leituras, comandos e navegador contra excesso de tokens")
+                            .size(11.0)
+                            .color(pal.muted),
+                    );
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let enabled = !s.paused;
+                    if ios_toggle(ui, enabled, pal).clicked() {
+                        let _ = self.cmd_tx.send(WorkerCmd::KillSwitch(enabled));
+                    }
+                });
             });
         });
     }
 
-    fn render_policy_tab(&mut self, ui: &mut egui::Ui, full_rect: Rect) {
+    fn render_policy_tab(&mut self, ui: &mut egui::Ui, pal: &Palette) {
         let p = &self.snap.policy;
-        glass_card(ui, full_rect, &self.assets, |ui| {
+        card(ui, pal, 18, Margin::same(18), |ui| {
             ui.label(
                 RichText::new("Política Ativa (.pctx/policy.toml)")
                     .size(14.5)
                     .strong()
-                    .color(TEXT_PRIMARY),
+                    .color(pal.text),
             );
             ui.label(
                 RichText::new(format!("Workspace: {}", self.snap.workspace))
                     .monospace()
-                    .size(11.0)
-                    .color(TEXT_SECONDARY),
+                    .size(11.2)
+                    .color(pal.muted),
             );
             ui.add_space(6.0);
+            row_divider(ui, pal);
             ui.columns(2, |cols| {
-                cols[0].label(RichText::new("Guards").size(12.5).strong().color(ACCENT_RUST));
+                cols[0].label(
+                    RichText::new("Guards")
+                        .size(13.0)
+                        .strong()
+                        .color(pal.accent_rust),
+                );
                 if let Some(obj) = p["guards"].as_object() {
                     for (k, v) in obj {
                         let on = v.as_bool().unwrap_or(false);
                         cols[0].horizontal(|ui| {
-                            ui.label(
-                                RichText::new(if on { "●" } else { "○" })
-                                    .color(if on { ACCENT_EMERALD } else { TEXT_MUTED }),
+                            status_pill(
+                                ui,
+                                if on { "ON" } else { "OFF" },
+                                if on { pal.accent_green } else { pal.muted },
+                                pal,
                             );
-                            ui.label(RichText::new(k).monospace().size(11.6).color(TEXT_PRIMARY));
+                            ui.label(RichText::new(k).monospace().size(11.8).color(pal.text));
                         });
                     }
                 }
                 cols[1].label(
                     RichText::new("Isolamento")
-                        .size(12.5)
+                        .size(13.0)
                         .strong()
-                        .color(ACCENT_EMERALD),
+                        .color(pal.accent_green),
                 );
                 if let Some(obj) = p["isolation"].as_object() {
                     for (k, v) in obj {
                         let on = v.as_bool().unwrap_or(false);
                         cols[1].horizontal(|ui| {
-                            ui.label(
-                                RichText::new(if on { "●" } else { "○" })
-                                    .color(if on { ACCENT_EMERALD } else { TEXT_MUTED }),
+                            status_pill(
+                                ui,
+                                if on { "ON" } else { "OFF" },
+                                if on { pal.accent_green } else { pal.muted },
+                                pal,
                             );
-                            ui.label(RichText::new(k).monospace().size(11.6).color(TEXT_PRIMARY));
+                            ui.label(RichText::new(k).monospace().size(11.8).color(pal.text));
                         });
                     }
                 }
             });
         });
 
-        glass_card(ui, full_rect, &self.assets, |ui| {
-            ui.label(
-                RichText::new("JSON Canônico")
-                    .size(13.2)
-                    .strong()
-                    .color(TEXT_PRIMARY),
-            );
+        card(ui, pal, 18, Margin::same(18), |ui| {
+            ui.label(RichText::new("JSON Canônico").size(13.5).strong().color(pal.text));
             let pretty = serde_json::to_string_pretty(p).unwrap_or_else(|_| "{}".to_string());
-            egui::ScrollArea::vertical()
-                .max_height(240.0)
-                .show(ui, |ui| {
-                    ui.label(
-                        RichText::new(pretty)
-                            .monospace()
-                            .size(10.8)
-                            .color(TEXT_SECONDARY),
-                    );
-                });
+            egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
+                ui.label(RichText::new(pretty).monospace().size(11.0).color(pal.muted));
+            });
         });
     }
 
-    fn render_models_tab(&mut self, ui: &mut egui::Ui, full_rect: Rect) {
+    fn render_models_tab(&mut self, ui: &mut egui::Ui, pal: &Palette) {
         ui.columns(2, |cols| {
-            glass_card(&mut cols[0], full_rect, &self.assets, |ui| {
-                ui.label(
-                    RichText::new("Hardware Nativo")
-                        .size(14.0)
-                        .strong()
-                        .color(TEXT_PRIMARY),
-                );
+            card(&mut cols[0], pal, 18, Margin::same(18), |ui| {
+                ui.label(RichText::new("Hardware Nativo").size(14.0).strong().color(pal.text));
                 if let Some(p) = &self.snap.probe {
                     let used_mb = p.total_ram_mb.saturating_sub(p.free_ram_mb);
                     let ram_ratio = if p.total_ram_mb > 0 {
@@ -751,61 +683,33 @@ impl PctxApp {
                     .flatten()
                     .collect::<Vec<_>>()
                     .join(", ");
-
                     ui.label(
-                        RichText::new(format!(
-                            "Perfil: {} · {} cores · {}",
-                            p.profile, p.cpu_cores, simd
-                        ))
-                        .size(11.6)
-                        .color(ACCENT_RUST),
+                        RichText::new(format!("Perfil: {} · {} cores · {}", p.profile, p.cpu_cores, simd))
+                            .size(11.8)
+                            .color(pal.accent_rust),
                     );
-                    ui.label(
-                        RichText::new(format!("GPU: {}", p.gpu_name))
-                            .size(11.2)
-                            .color(TEXT_SECONDARY),
-                    );
+                    ui.label(RichText::new(format!("GPU: {}", p.gpu_name)).size(11.4).color(pal.muted));
                     ui.add_space(4.0);
-                    glass_meter(
+                    metric_bar_row(
                         ui,
-                        "RAM",
-                        &format!(
-                            "{:.1}/{:.1} GB",
-                            used_mb as f32 / 1024.0,
-                            p.total_ram_mb as f32 / 1024.0
-                        ),
+                        "RAM em uso",
+                        "Memória física do sistema",
+                        &format!("{:.1}/{:.1} GB", used_mb as f32 / 1024.0, p.total_ram_mb as f32 / 1024.0),
                         ram_ratio,
-                        ACCENT_INDIGO,
+                        pal.accent_indigo,
+                        pal,
                     );
-                    if p.gpu_vram_total_mb > 0 {
-                        glass_meter(
-                            ui,
-                            "VRAM",
-                            &format!("{:.1} GB", p.gpu_vram_total_mb as f32 / 1024.0),
-                            0.5,
-                            ACCENT_CYAN,
-                        );
-                    }
                 } else {
-                    ui.label(RichText::new("Sem dados do probe.").color(TEXT_MUTED));
+                    ui.label(RichText::new("Sem dados do probe.").color(pal.muted));
                 }
             });
 
-            glass_card(&mut cols[1], full_rect, &self.assets, |ui| {
+            card(&mut cols[1], pal, 18, Margin::same(18), |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new("Bench 2D (Model2Vec)")
-                            .size(14.0)
-                            .strong()
-                            .color(TEXT_PRIMARY),
-                    );
+                    ui.label(RichText::new("Bench 2D (Model2Vec)").size(14.0).strong().color(pal.text));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let lbl = if self.bench_running {
-                            "Rodando..."
-                        } else {
-                            "Rodar Bench"
-                        };
-                        if glass_button(ui, lbl, Some(ACCENT_EMERALD)).clicked()
+                        let lbl = if self.bench_running { "Rodando..." } else { "Rodar Bench" };
+                        if pill_button(ui, lbl, Some(pal.accent_green), pal).clicked()
                             && !self.bench_running
                         {
                             self.bench_running = true;
@@ -820,60 +724,72 @@ impl PctxApp {
                             b.backend, b.avg_embed_ms, b.p95_embed_ms, b.estimated_ram_mb
                         ))
                         .monospace()
-                        .size(10.6)
-                        .color(ACCENT_CYAN),
+                        .size(11.0)
+                        .color(pal.accent_blue),
                     );
-                    ui.add_space(4.0);
-                    compare_bars(
+                    let max_v = b
+                        .sample_cosine_similar_vs_unrelated
+                        .0
+                        .max(b.sample_cosine_similar_vs_unrelated.1)
+                        .max(0.01);
+                    metric_bar_row(
                         ui,
                         "Similar",
-                        b.sample_cosine_similar_vs_unrelated.0,
+                        "Cosseno entre frases parecidas",
+                        &format!("{:.4}", b.sample_cosine_similar_vs_unrelated.0),
+                        b.sample_cosine_similar_vs_unrelated.0 / max_v,
+                        pal.accent_green,
+                        pal,
+                    );
+                    metric_bar_row(
+                        ui,
                         "Diferente",
-                        b.sample_cosine_similar_vs_unrelated.1,
+                        "Cosseno entre frases distintas",
+                        &format!("{:.4}", b.sample_cosine_similar_vs_unrelated.1),
+                        b.sample_cosine_similar_vs_unrelated.1 / max_v,
+                        pal.accent_indigo,
+                        pal,
                     );
                 } else {
                     ui.label(
-                        RichText::new("Clique em \"Rodar Bench\" para medir latência real em 2D.")
-                            .size(11.4)
-                            .color(TEXT_MUTED),
+                        RichText::new("Clique em \"Rodar Bench\" para medir latência real.")
+                            .size(11.6)
+                            .color(pal.muted),
                     );
                 }
             });
         });
 
-        glass_card(ui, full_rect, &self.assets, |ui| {
+        card(ui, pal, 18, Margin::same(18), |ui| {
             ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("Modelos do Catálogo")
-                        .size(13.5)
-                        .strong()
-                        .color(TEXT_PRIMARY),
-                );
+                ui.label(RichText::new("Modelos do Catálogo").size(14.0).strong().color(pal.text));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if glass_button(ui, "Unload RAM", Some(ACCENT_ROSE)).clicked() {
+                    if pill_button(ui, "Unload RAM", Some(pal.accent_red), pal).clicked() {
                         let _ = self.cmd_tx.send(WorkerCmd::UnloadModels);
                     }
                 });
             });
             for m in &self.snap.models {
+                row_divider(ui, pal);
                 ui.horizontal(|ui| {
                     let col = if m.state == "installed" {
-                        ACCENT_EMERALD
+                        pal.accent_green
                     } else {
-                        TEXT_MUTED
+                        pal.muted
                     };
-                    ui.label(RichText::new("●").color(col));
-                    ui.label(RichText::new(&m.id).monospace().size(11.6).color(TEXT_PRIMARY));
+                    let (dot_r, _) = ui.allocate_exact_size(Vec2::splat(8.0), egui::Sense::hover());
+                    ui.painter().circle_filled(dot_r.center(), 3.6, col);
+                    ui.label(RichText::new(&m.id).monospace().size(12.0).color(pal.text));
                     let mb = if m.bytes > 0 {
                         format!("{:.1} MB", m.bytes as f64 / (1024.0 * 1024.0))
                     } else {
                         "—".to_string()
                     };
-                    ui.label(RichText::new(mb).monospace().size(10.8).color(TEXT_SECONDARY));
+                    ui.label(RichText::new(mb).monospace().size(11.2).color(pal.muted));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if m.state == "installed" {
-                            ui.label(RichText::new("SHA-256 OK").size(10.8).color(ACCENT_EMERALD));
-                        } else if glass_button(ui, "Baixar", Some(ACCENT_BLUE)).clicked() {
+                            status_pill(ui, "SHA-256 OK", pal.accent_green, pal);
+                        } else if pill_button(ui, "Baixar", Some(pal.accent_blue), pal).clicked() {
                             let _ = self.cmd_tx.send(WorkerCmd::PullModel(m.id.clone()));
                         }
                     });
@@ -887,61 +803,43 @@ impl PctxApp {
                         rt.state, rt.backend, rt.calls, rt.idle_ttl_secs
                     ))
                     .monospace()
-                    .size(10.5)
-                    .color(TEXT_MUTED),
+                    .size(10.8)
+                    .color(pal.muted),
                 );
             }
         });
     }
 
-    fn render_swarm_tab(&mut self, ui: &mut egui::Ui, full_rect: Rect) {
+    fn render_swarm_tab(&mut self, ui: &mut egui::Ui, pal: &Palette) {
         ui.columns(2, |cols| {
-            glass_card(&mut cols[0], full_rect, &self.assets, |ui| {
-                ui.label(
-                    RichText::new("Sessões Swarm")
-                        .size(14.0)
-                        .strong()
-                        .color(TEXT_PRIMARY),
-                );
+            card(&mut cols[0], pal, 18, Margin::same(18), |ui| {
+                ui.label(RichText::new("Sessões Swarm").size(14.0).strong().color(pal.text));
+                row_divider(ui, pal);
                 if self.snap.swarm_sessions.is_empty() {
                     ui.label(
                         RichText::new("Nenhuma sessão Swarm ativa neste workspace.")
-                            .size(11.6)
-                            .color(TEXT_MUTED),
+                            .size(12.0)
+                            .color(pal.muted),
                     );
                 } else {
                     for s in &self.snap.swarm_sessions {
-                        ui.label(
-                            RichText::new(s.to_string())
-                                .monospace()
-                                .size(10.8)
-                                .color(TEXT_SECONDARY),
-                        );
+                        ui.label(RichText::new(s.to_string()).monospace().size(11.0).color(pal.text));
                     }
                 }
             });
-            glass_card(&mut cols[1], full_rect, &self.assets, |ui| {
-                ui.label(
-                    RichText::new("Receitas de Browser")
-                        .size(14.0)
-                        .strong()
-                        .color(TEXT_PRIMARY),
-                );
+            card(&mut cols[1], pal, 18, Margin::same(18), |ui| {
+                ui.label(RichText::new("Receitas de Browser").size(14.0).strong().color(pal.text));
+                row_divider(ui, pal);
                 if self.snap.recipes.is_empty() {
                     ui.label(
                         RichText::new("Nenhuma receita salva neste workspace.")
-                            .size(11.6)
-                            .color(TEXT_MUTED),
+                            .size(12.0)
+                            .color(pal.muted),
                     );
                 } else {
                     for r in &self.snap.recipes {
                         let name = r["name"].as_str().unwrap_or("receita");
-                        ui.label(
-                            RichText::new(format!("• {name}"))
-                                .monospace()
-                                .size(11.6)
-                                .color(TEXT_PRIMARY),
-                        );
+                        ui.label(RichText::new(name).monospace().size(12.0).color(pal.text));
                     }
                 }
             });
@@ -949,10 +847,10 @@ impl PctxApp {
     }
 }
 
-fn metric_row(label: &str, value: &str, value_col: egui::Color32, ui: &mut egui::Ui) {
+fn metric_kv(ui: &mut egui::Ui, label: &str, value: &str, col: egui::Color32, pal: &Palette) {
     ui.horizontal(|ui| {
-        ui.label(RichText::new(format!("{label}:")).size(11.4).color(TEXT_MUTED));
-        ui.label(RichText::new(value).size(12.2).strong().color(value_col));
+        ui.label(RichText::new(format!("{label}:")).size(11.8).color(pal.muted));
+        ui.label(RichText::new(value).size(12.4).strong().color(col));
     });
 }
 
@@ -978,38 +876,39 @@ fn short_folder_name(path: &str) -> String {
 impl eframe::App for PctxApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_events();
+        let pal = self.palette();
 
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(ctx, |ui| {
                 let full_rect = ui.max_rect();
-                paint_wallpaper(ui, full_rect, &self.assets);
+                paint_backdrop(ui, full_rect, &pal);
 
                 ui.allocate_new_ui(
-                    egui::UiBuilder::new().max_rect(full_rect.shrink(14.0)),
+                    egui::UiBuilder::new().max_rect(full_rect.shrink(16.0)),
                     |ui| {
-                        self.render_topbar(ui, full_rect);
+                        self.render_topbar(ctx, ui, &pal);
                         ui.add_space(12.0);
 
                         egui::ScrollArea::vertical()
                             .auto_shrink([false, false])
                             .show(ui, |ui| match self.tab {
-                                Tab::Health => self.render_health_tab(ui, full_rect),
-                                Tab::Policy => self.render_policy_tab(ui, full_rect),
-                                Tab::Models => self.render_models_tab(ui, full_rect),
-                                Tab::Swarm => self.render_swarm_tab(ui, full_rect),
+                                Tab::Health => self.render_health_tab(ui, &pal),
+                                Tab::Policy => self.render_policy_tab(ui, &pal),
+                                Tab::Models => self.render_models_tab(ui, &pal),
+                                Tab::Swarm => self.render_swarm_tab(ui, &pal),
                             });
                     },
                 );
 
                 if let Some((msg, is_err, _)) = &self.feedback {
-                    let col = if *is_err { ACCENT_ROSE } else { ACCENT_EMERALD };
+                    let col = if *is_err { pal.accent_red } else { pal.accent_green };
                     let toast_rect = Rect::from_min_size(
-                        egui::Pos2::new(full_rect.left() + 18.0, full_rect.bottom() - 40.0),
-                        Vec2::new(420.0, 28.0),
+                        egui::Pos2::new(full_rect.left() + 18.0, full_rect.bottom() - 42.0),
+                        Vec2::new(420.0, 30.0),
                     );
                     ui.allocate_new_ui(egui::UiBuilder::new().max_rect(toast_rect), |ui| {
-                        status_pill(ui, msg, col);
+                        status_pill(ui, msg, col, &pal);
                     });
                 }
             });
@@ -1037,8 +936,8 @@ fn load_window_icon() -> egui::IconData {
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size(Vec2::new(960.0, 610.0))
-            .with_min_inner_size(Vec2::new(820.0, 520.0))
+            .with_inner_size(Vec2::new(1020.0, 650.0))
+            .with_min_inner_size(Vec2::new(860.0, 560.0))
             .with_icon(load_window_icon())
             .with_title("pctx v4 Control Center"),
         ..Default::default()

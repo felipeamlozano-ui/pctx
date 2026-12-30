@@ -1,8 +1,6 @@
-//! Real optical-blur Apple iOS 26 / macOS Tahoe Liquid Glass engine for egui.
-//!
-//! Uses a pre-baked Gaussian-blurred wallpaper texture mapped screen-space UV
-//! inside every rounded glass surface (zero GPU shader cost, 0% idle CPU, genuine
-//! frosted refraction matching Apple's `CABackdropLayer`).
+//! Clean, airy, macOS/LanAPP-inspired visual system for egui.
+//! Light mode by default (matching LanAPP's `#eef3fb` frosted look),
+//! with a crisp Dark mode toggle (`#0b1120`).
 
 use eframe::egui::{
     self, Color32, ColorImage, CornerRadius, Frame, Margin, Pos2, Rect, Response, RichText, Sense,
@@ -14,387 +12,353 @@ pub fn rgba(r: u8, g: u8, b: u8, a: u8) -> Color32 {
     Color32::from_rgba_unmultiplied(r, g, b, a)
 }
 
-pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(248, 250, 255);
-pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(194, 204, 224);
-pub const TEXT_MUTED: Color32 = Color32::from_rgb(138, 150, 174);
-
-pub const ACCENT_RUST: Color32 = Color32::from_rgb(249, 115, 22);
-pub const ACCENT_BLUE: Color32 = Color32::from_rgb(64, 156, 255);
-pub const ACCENT_CYAN: Color32 = Color32::from_rgb(90, 200, 250);
-pub const ACCENT_EMERALD: Color32 = Color32::from_rgb(48, 209, 88);
-pub const ACCENT_INDIGO: Color32 = Color32::from_rgb(139, 148, 255);
-pub const ACCENT_AMBER: Color32 = Color32::from_rgb(255, 214, 10);
-pub const ACCENT_ROSE: Color32 = Color32::from_rgb(255, 69, 58);
-
-pub struct GlassAssets {
-    pub backdrop: TextureHandle,
-    pub backdrop_blur: TextureHandle,
-    pub brand_icon: TextureHandle,
+#[derive(Debug, Clone, Copy)]
+pub struct Palette {
+    pub dark: bool,
+    pub bg_base: Color32,
+    pub surface: Color32,
+    pub surface_alt: Color32,
+    pub seg_track: Color32,
+    pub seg_active: Color32,
+    pub border: Color32,
+    pub divider: Color32,
+    pub text: Color32,
+    pub muted: Color32,
+    pub shadow: Color32,
+    pub track_bg: Color32,
+    pub accent_rust: Color32,
+    pub accent_blue: Color32,
+    pub accent_green: Color32,
+    pub accent_amber: Color32,
+    pub accent_red: Color32,
+    pub accent_indigo: Color32,
 }
 
-impl GlassAssets {
-    pub fn load(ctx: &egui::Context) -> Self {
-        let backdrop = decode_texture(ctx, "pctx_backdrop", include_bytes!("../assets/backdrop.jpg"));
-        let backdrop_blur = decode_texture(
-            ctx,
-            "pctx_backdrop_blur",
-            include_bytes!("../assets/backdrop_blur.jpg"),
-        );
-        let brand_icon = decode_texture(
-            ctx,
-            "pctx_brand_icon",
-            include_bytes!("../assets/brand_96.png"),
-        );
+impl Palette {
+    pub fn light() -> Self {
         Self {
-            backdrop,
-            backdrop_blur,
-            brand_icon,
+            dark: false,
+            bg_base: Color32::from_rgb(238, 243, 251), // #eef3fb (LanAPP)
+            surface: Color32::from_rgb(255, 255, 255),
+            surface_alt: Color32::from_rgb(248, 250, 252),
+            seg_track: Color32::from_rgb(235, 239, 246),
+            seg_active: Color32::from_rgb(255, 255, 255),
+            border: rgba(15, 23, 42, 22),
+            divider: rgba(15, 23, 42, 16),
+            text: Color32::from_rgb(15, 23, 42), // #0f172a
+            muted: Color32::from_rgb(100, 116, 139), // #64748b
+            shadow: rgba(15, 23, 42, 14),
+            track_bg: Color32::from_rgb(226, 232, 240),
+            accent_rust: Color32::from_rgb(234, 88, 12), // #ea580c
+            accent_blue: Color32::from_rgb(0, 122, 255), // #007aff
+            accent_green: Color32::from_rgb(52, 199, 89), // #34c759
+            accent_amber: Color32::from_rgb(217, 119, 6),
+            accent_red: Color32::from_rgb(255, 59, 48), // #ff3b30
+            accent_indigo: Color32::from_rgb(99, 102, 241),
+        }
+    }
+
+    pub fn dark() -> Self {
+        Self {
+            dark: true,
+            bg_base: Color32::from_rgb(11, 17, 32), // #0b1120 (LanAPP dark)
+            surface: Color32::from_rgb(22, 30, 48),
+            surface_alt: Color32::from_rgb(15, 23, 42),
+            seg_track: Color32::from_rgb(15, 22, 38),
+            seg_active: Color32::from_rgb(36, 48, 74),
+            border: rgba(255, 255, 255, 24),
+            divider: rgba(255, 255, 255, 16),
+            text: Color32::from_rgb(248, 250, 252), // #f8fafc
+            muted: Color32::from_rgb(148, 163, 184), // #94a3b8
+            shadow: rgba(0, 0, 0, 68),
+            track_bg: rgba(255, 255, 255, 28),
+            accent_rust: Color32::from_rgb(249, 115, 22),
+            accent_blue: Color32::from_rgb(10, 132, 255),
+            accent_green: Color32::from_rgb(48, 209, 88),
+            accent_amber: Color32::from_rgb(251, 191, 36),
+            accent_red: Color32::from_rgb(255, 69, 58),
+            accent_indigo: Color32::from_rgb(129, 140, 248),
         }
     }
 }
 
-fn decode_texture(ctx: &egui::Context, name: &str, bytes: &[u8]) -> TextureHandle {
+pub fn load_brand_icon(ctx: &egui::Context) -> TextureHandle {
+    let bytes = include_bytes!("../assets/brand_96.png");
     let img = image::load_from_memory(bytes)
-        .expect("embedded asset decode failed")
+        .expect("brand_96.png decode failed")
         .to_rgba8();
     let size = [img.width() as usize, img.height() as usize];
     let color_image = ColorImage::from_rgba_unmultiplied(size, img.as_raw());
-    ctx.load_texture(name, color_image, TextureOptions::LINEAR)
+    ctx.load_texture("pctx_brand_icon", color_image, TextureOptions::LINEAR)
 }
 
-pub fn install_theme(ctx: &egui::Context) {
-    let mut visuals = egui::Visuals::dark();
-    visuals.window_fill = Color32::from_rgb(6, 7, 11);
-    visuals.panel_fill = Color32::TRANSPARENT;
-    visuals.override_text_color = Some(TEXT_PRIMARY);
-    visuals.faint_bg_color = rgba(255, 255, 255, 10);
-    visuals.extreme_bg_color = rgba(8, 10, 18, 160);
-    visuals.popup_shadow = egui::epaint::Shadow {
-        offset: [0, 8],
-        blur: 22,
-        spread: 0,
-        color: rgba(0, 0, 0, 130),
+pub fn install_theme(ctx: &egui::Context, pal: &Palette) {
+    let mut visuals = if pal.dark {
+        egui::Visuals::dark()
+    } else {
+        egui::Visuals::light()
     };
 
-    visuals.widgets.noninteractive.bg_fill = rgba(255, 255, 255, 12);
-    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, rgba(255, 255, 255, 28));
-    visuals.widgets.noninteractive.corner_radius = CornerRadius::same(12);
-    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
+    visuals.window_fill = pal.bg_base;
+    visuals.panel_fill = Color32::TRANSPARENT;
+    visuals.override_text_color = Some(pal.text);
+    visuals.faint_bg_color = pal.surface_alt;
+    visuals.extreme_bg_color = pal.surface;
+    visuals.hyperlink_color = pal.accent_blue;
+    visuals.popup_shadow = egui::epaint::Shadow {
+        offset: [0, 6],
+        blur: 16,
+        spread: 0,
+        color: pal.shadow,
+    };
 
-    visuals.widgets.inactive.bg_fill = rgba(255, 255, 255, 14);
-    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, rgba(255, 255, 255, 30));
-    visuals.widgets.inactive.corner_radius = CornerRadius::same(12);
-    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
+    // Ensure ComboBox / buttons / TextEdit ALWAYS have crisp high-contrast colors
+    visuals.widgets.noninteractive.bg_fill = pal.surface;
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, pal.border);
+    visuals.widgets.noninteractive.corner_radius = CornerRadius::same(10);
+    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, pal.text);
 
-    visuals.widgets.hovered.bg_fill = rgba(255, 255, 255, 28);
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, rgba(255, 255, 255, 68));
-    visuals.widgets.hovered.corner_radius = CornerRadius::same(12);
-    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
+    visuals.widgets.inactive.bg_fill = pal.surface;
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, pal.border);
+    visuals.widgets.inactive.corner_radius = CornerRadius::same(10);
+    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, pal.text);
 
-    visuals.widgets.active.bg_fill = rgba(249, 115, 22, 52);
-    visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, rgba(249, 115, 22, 160));
-    visuals.widgets.active.corner_radius = CornerRadius::same(12);
-    visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
+    visuals.widgets.hovered.bg_fill = pal.surface_alt;
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, pal.border);
+    visuals.widgets.hovered.corner_radius = CornerRadius::same(10);
+    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, pal.text);
 
-    visuals.selection.bg_fill = rgba(249, 115, 22, 64);
-    visuals.selection.stroke = Stroke::new(1.0_f32, ACCENT_RUST);
+    visuals.widgets.active.bg_fill = pal.seg_active;
+    visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, pal.accent_rust);
+    visuals.widgets.active.corner_radius = CornerRadius::same(10);
+    visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, pal.text);
+
+    visuals.widgets.open.bg_fill = pal.surface;
+    visuals.widgets.open.bg_stroke = Stroke::new(1.0_f32, pal.accent_rust);
+    visuals.widgets.open.corner_radius = CornerRadius::same(10);
+    visuals.widgets.open.fg_stroke = Stroke::new(1.0_f32, pal.text);
+
+    visuals.selection.bg_fill = rgba(pal.accent_blue.r(), pal.accent_blue.g(), pal.accent_blue.b(), 40);
+    visuals.selection.stroke = Stroke::new(1.0_f32, pal.accent_blue);
+
     ctx.set_visuals(visuals);
 
     let mut style = (*ctx.style()).clone();
     style.spacing.item_spacing = Vec2::new(10.0, 10.0);
-    style.spacing.button_padding = Vec2::new(11.0, 5.5);
+    style.spacing.button_padding = Vec2::new(12.0, 6.0);
     style.spacing.window_margin = Margin::same(0);
-    style.spacing.scroll.floating = true;
-    style.spacing.scroll.bar_width = 4.0;
+    style.spacing.scroll.floating = false;
+    style.spacing.scroll.bar_width = 6.0;
     ctx.set_style(style);
 }
 
-/// Paints the full-bleed sharp flowing Liquid Glass wallpaper behind everything.
-pub fn paint_wallpaper(ui: &egui::Ui, full_rect: Rect, assets: &GlassAssets) {
-    let painter = ui.painter();
-    painter.rect_filled(full_rect, 0.0, Color32::from_rgb(6, 7, 11));
-    painter.image(
-        assets.backdrop.id(),
-        full_rect,
-        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-        Color32::WHITE,
-    );
-}
+/// Paints the subtle, airy LanAPP background gradient washes.
+pub fn paint_backdrop(ui: &egui::Ui, rect: Rect, pal: &Palette) {
+    let p = ui.painter();
+    p.rect_filled(rect, 0.0, pal.bg_base);
 
-/// Computes normalized screen-space UV coordinates so the blurred texture inside
-/// a card lines up optically with the sharp wallpaper behind it.
-#[inline]
-fn screen_uv(rect: Rect, full_rect: Rect) -> Rect {
-    let w = full_rect.width().max(1.0);
-    let h = full_rect.height().max(1.0);
-    Rect::from_min_max(
-        Pos2::new(
-            ((rect.left() - full_rect.left()) / w).clamp(0.0, 1.0),
-            ((rect.top() - full_rect.top()) / h).clamp(0.0, 1.0),
-        ),
-        Pos2::new(
-            ((rect.right() - full_rect.left()) / w).clamp(0.0, 1.0),
-            ((rect.bottom() - full_rect.top()) / h).clamp(0.0, 1.0),
-        ),
-    )
-}
-
-/// Draws the authentic iOS 26 / macOS Tahoe frosted Liquid Glass surface behind a rect.
-#[allow(dead_code)]
-pub fn paint_liquid_glass(
-    ui: &egui::Ui,
-    rect: Rect,
-    full_rect: Rect,
-    radius: u8,
-    assets: &GlassAssets,
-    tint_alpha: u8,
-    accent_rim: Option<Color32>,
-) {
-    let painter = ui.painter();
-    let cr = CornerRadius::same(radius);
-
-    // 1. Soft floating ambient drop shadow
-    let shadow_rect = rect.translate(Vec2::new(0.0, 6.0)).expand(1.0);
-    painter.rect_filled(shadow_rect, CornerRadius::same(radius.saturating_add(1)), rgba(0, 0, 0, 62));
-
-    // 2. Real Gaussian-blurred backdrop texture mapped to exact screen UV
-    let uv = screen_uv(rect, full_rect);
-    egui::Image::new(&assets.backdrop_blur)
-        .uv(uv)
-        .corner_radius(cr)
-        .tint(rgba(255, 255, 255, 215))
-        .paint_at(ui, rect);
-
-    // 3. Smoked translucent glass veil for crisp readability
-    painter.rect_filled(rect, cr, rgba(16, 20, 32, tint_alpha));
-
-    // 4. Delicate white inner frost sheen (upper half only)
-    let frost_h = (rect.height() * 0.48).min(64.0);
-    let frost_rect = Rect::from_min_max(rect.min, Pos2::new(rect.right(), rect.top() + frost_h));
-    painter.rect_filled(
-        frost_rect,
-        CornerRadius {
-            nw: radius,
-            ne: radius,
-            sw: 0,
-            se: 0,
-        },
-        rgba(255, 255, 255, 11),
-    );
-
-    // 5. Outer subtle rim border (or tinted active accent rim)
-    let outer_rim = match accent_rim {
-        Some(c) => rgba(c.r(), c.g(), c.b(), 155),
-        None => rgba(255, 255, 255, 44),
+    let glows = if pal.dark {
+        [
+            (Pos2::new(rect.left() + rect.width() * 0.12, rect.top() + rect.height() * 0.10), rect.width() * 0.38, (37, 99, 235, 22_u8)),
+            (Pos2::new(rect.left() + rect.width() * 0.88, rect.top() + rect.height() * 0.88), rect.width() * 0.38, (139, 92, 246, 18_u8)),
+            (Pos2::new(rect.left() + rect.width() * 0.50, rect.top() + rect.height() * 0.45), rect.width() * 0.34, (234, 88, 12, 10_u8)),
+        ]
+    } else {
+        [
+            (Pos2::new(rect.left() + rect.width() * 0.10, rect.top() + rect.height() * 0.10), rect.width() * 0.40, (59, 130, 246, 18_u8)),
+            (Pos2::new(rect.left() + rect.width() * 0.90, rect.top() + rect.height() * 0.90), rect.width() * 0.40, (168, 85, 247, 14_u8)),
+            (Pos2::new(rect.left() + rect.width() * 0.50, rect.top() + rect.height() * 0.45), rect.width() * 0.36, (20, 184, 166, 10_u8)),
+        ]
     };
-    painter.rect_stroke(rect, cr, Stroke::new(1.0_f32, outer_rim), StrokeKind::Inside);
-
-    // 6. Specular refraction highlights (top bright edge + bottom softer edge)
-    let inset = (radius as f32 * 0.85).min(rect.width() * 0.25);
-    if rect.width() > inset * 2.0 + 4.0 {
-        painter.line_segment(
-            [
-                Pos2::new(rect.left() + inset, rect.top() + 0.9),
-                Pos2::new(rect.right() - inset, rect.top() + 0.9),
-            ],
-            Stroke::new(1.1_f32, rgba(255, 255, 255, 118)),
-        );
-        painter.line_segment(
-            [
-                Pos2::new(rect.left() + inset, rect.bottom() - 0.9),
-                Pos2::new(rect.right() - inset, rect.bottom() - 0.9),
-            ],
-            Stroke::new(0.9_f32, rgba(255, 255, 255, 46)),
-        );
+    for (center, radius, (r, g, b, a)) in glows {
+        for (s, w) in [(1.0_f32, 0.30_f32), (0.72, 0.38), (0.45, 0.48)] {
+            let alpha = (a as f32 * w).round().clamp(1.0, 255.0) as u8;
+            p.circle_filled(center, radius * s, rgba(r, g, b, alpha));
+        }
     }
 }
 
-/// Container helper that renders a real frosted Liquid Glass panel around any egui content.
-pub fn glass_panel<R>(
+/// Full-width crisp white/dark card matching LanAPP `.glass-card`.
+pub fn card<R>(
     ui: &mut egui::Ui,
-    full_rect: Rect,
-    assets: &GlassAssets,
+    pal: &Palette,
     radius: u8,
     margin: Margin,
-    tint_alpha: u8,
-    accent_rim: Option<Color32>,
     add_contents: impl FnOnce(&mut egui::Ui) -> R,
-) -> (egui::Response, R) {
-    // Allocate a background shape slot BEFORE painting child content so glass sits underneath
+) -> R {
+    let target_w = ui.available_width().max(120.0);
     let bg_idx = ui.painter().add(egui::Shape::Noop);
     let inner = Frame::new()
         .fill(Color32::TRANSPARENT)
         .inner_margin(margin)
-        .show(ui, add_contents);
-
-    let rect = inner.response.rect;
-    // Draw glass layers into a temporary painter shape list, then swap onto background slot
-    let mut shapes = Vec::with_capacity(8);
-    let cr = CornerRadius::same(radius);
-
-    // Drop shadow
-    let shadow_rect = rect.translate(Vec2::new(0.0, 5.0)).expand(1.0);
-    shapes.push(egui::Shape::rect_filled(
-        shadow_rect,
-        CornerRadius::same(radius.saturating_add(1)),
-        rgba(0, 0, 0, 68),
-    ));
-
-    // Blurred UV-aligned backdrop texture inside rounded rect
-    let uv = screen_uv(rect, full_rect);
-    let mut rect_shape = egui::epaint::RectShape::filled(rect, cr, rgba(255, 255, 255, 222));
-    rect_shape.brush = Some(std::sync::Arc::new(egui::epaint::Brush {
-        fill_texture_id: assets.backdrop_blur.id(),
-        uv,
-    }));
-    shapes.push(egui::Shape::Rect(rect_shape));
-
-    // Smoked translucent glass veil
-    shapes.push(egui::Shape::rect_filled(rect, cr, rgba(16, 20, 34, tint_alpha)));
-
-    // Delicate top frost sheen
-    let frost_h = (rect.height() * 0.42).min(56.0);
-    shapes.push(egui::Shape::rect_filled(
-        Rect::from_min_max(rect.min, Pos2::new(rect.right(), rect.top() + frost_h)),
-        CornerRadius {
-            nw: radius,
-            ne: radius,
-            sw: 0,
-            se: 0,
-        },
-        rgba(255, 255, 255, 10),
-    ));
-
-    // Outer glass rim
-    let outer_rim = match accent_rim {
-        Some(c) => rgba(c.r(), c.g(), c.b(), 155),
-        None => rgba(255, 255, 255, 48),
-    };
-    shapes.push(egui::Shape::rect_stroke(
-        rect,
-        cr,
-        Stroke::new(1.0_f32, outer_rim),
-        StrokeKind::Inside,
-    ));
-
-    // Top + bottom specular refraction edges
-    let inset = (radius as f32 * 0.85).min(rect.width() * 0.25);
-    if rect.width() > inset * 2.0 + 4.0 {
-        shapes.push(egui::Shape::line_segment(
-            [
-                Pos2::new(rect.left() + inset, rect.top() + 0.9),
-                Pos2::new(rect.right() - inset, rect.top() + 0.9),
-            ],
-            Stroke::new(1.1_f32, rgba(255, 255, 255, 128)),
-        ));
-        shapes.push(egui::Shape::line_segment(
-            [
-                Pos2::new(rect.left() + inset, rect.bottom() - 0.9),
-                Pos2::new(rect.right() - inset, rect.bottom() - 0.9),
-            ],
-            Stroke::new(0.9_f32, rgba(255, 255, 255, 50)),
-        ));
-    }
-
-    ui.painter().set(bg_idx, egui::Shape::Vec(shapes));
-    (inner.response, inner.inner)
-}
-
-/// Primary frosted card (Apple iOS 26 squircle 22px radius).
-pub fn glass_card<R>(
-    ui: &mut egui::Ui,
-    full_rect: Rect,
-    assets: &GlassAssets,
-    add_contents: impl FnOnce(&mut egui::Ui) -> R,
-) -> R {
-    glass_panel(ui, full_rect, assets, 22, Margin::same(15), 118, None, add_contents).1
-}
-
-/// Compact frosted status pill with live indicator dot.
-pub fn status_pill(ui: &mut egui::Ui, label: &str, color: Color32) {
-    let fill = rgba(color.r(), color.g(), color.b(), 36);
-    let border = rgba(color.r(), color.g(), color.b(), 120);
-    let inner = Frame::new()
-        .fill(fill)
-        .stroke(Stroke::new(1.0_f32, border))
-        .corner_radius(CornerRadius::same(20))
-        .inner_margin(Margin::symmetric(10, 4))
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                let (dot_rect, _) = ui.allocate_exact_size(Vec2::splat(7.0), Sense::hover());
-                let c = dot_rect.center();
-                ui.painter().circle_filled(c, 4.6, rgba(color.r(), color.g(), color.b(), 65));
-                ui.painter().circle_filled(c, 2.8, color);
-                ui.label(RichText::new(label).size(11.3).strong().color(TEXT_PRIMARY));
-            });
+            ui.set_min_width((target_w - (margin.left + margin.right) as f32).max(80.0));
+            add_contents(ui)
         });
+
     let r = inner.response.rect;
+    let cr = CornerRadius::same(radius);
+    let shapes = vec![
+        egui::Shape::rect_filled(
+            r.translate(Vec2::new(0.0, 3.0)),
+            cr,
+            pal.shadow,
+        ),
+        egui::Shape::rect_filled(r, cr, pal.surface),
+        egui::Shape::rect_stroke(r, cr, Stroke::new(1.0_f32, pal.border), StrokeKind::Inside),
+    ];
+    ui.painter().set(bg_idx, egui::Shape::Vec(shapes));
+    inner.inner
+}
+
+/// Clean horizontal hairline divider inside cards (LanAPP settings rows).
+pub fn row_divider(ui: &mut egui::Ui, pal: &Palette) {
+    let w = ui.available_width().max(40.0);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 1.0), Sense::hover());
     ui.painter().line_segment(
-        [
-            Pos2::new(r.left() + 10.0, r.top() + 0.8),
-            Pos2::new(r.right() - 10.0, r.top() + 0.8),
-        ],
-        Stroke::new(0.8_f32, rgba(255, 255, 255, 76)),
+        [Pos2::new(rect.left(), rect.center().y), Pos2::new(rect.right(), rect.center().y)],
+        Stroke::new(1.0_f32, pal.divider),
     );
 }
 
-/// iOS 26 floating pill segmented tab.
-pub fn seg_tab(ui: &mut egui::Ui, label: &str, selected: bool) -> Response {
-    let font_id = egui::FontId::proportional(12.2);
-    let text_w = ui.fonts(|f| {
-        f.layout_no_wrap(label.to_string(), font_id.clone(), TEXT_PRIMARY)
-            .size()
-            .x
-    });
-    let width = (text_w + 26.0).max(66.0);
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 28.0), Sense::click());
+/// LanAPP segmented tab button inside `.seg-nav`.
+pub fn seg_tab(ui: &mut egui::Ui, label: &str, selected: bool, pal: &Palette) -> Response {
+    let font = egui::FontId::proportional(12.5);
+    let text_w = ui.fonts(|f| f.layout_no_wrap(label.to_string(), font.clone(), pal.text).size().x);
+    let w = (text_w + 28.0).max(74.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 30.0), Sense::click());
 
-    let fill = if selected {
-        rgba(255, 255, 255, 38)
-    } else if resp.hovered() {
-        rgba(255, 255, 255, 18)
-    } else {
-        Color32::TRANSPARENT
-    };
-    let stroke = if selected {
-        Stroke::new(1.0_f32, rgba(255, 255, 255, 92))
-    } else {
-        Stroke::NONE
-    };
-    let painter = ui.painter();
-    painter.rect(rect, CornerRadius::same(14), fill, stroke, StrokeKind::Inside);
+    let p = ui.painter();
+    let cr = CornerRadius::same(10);
     if selected {
-        painter.line_segment(
-            [
-                Pos2::new(rect.left() + 12.0, rect.top() + 0.8),
-                Pos2::new(rect.right() - 12.0, rect.top() + 0.8),
-            ],
-            Stroke::new(0.9_f32, rgba(255, 255, 255, 150)),
-        );
+        p.rect_filled(rect.translate(Vec2::new(0.0, 1.5)), cr, pal.shadow);
+        p.rect_filled(rect, cr, pal.seg_active);
+        p.rect_stroke(rect, cr, Stroke::new(1.0_f32, pal.border), StrokeKind::Inside);
+    } else if resp.hovered() {
+        p.rect_filled(rect, cr, rgba(120, 120, 128, 22));
     }
-    painter.text(
+
+    p.text(
         rect.center(),
         egui::Align2::CENTER_CENTER,
         label,
-        font_id,
-        if selected { TEXT_PRIMARY } else { TEXT_SECONDARY },
+        font,
+        if selected { pal.text } else { pal.muted },
     );
     resp
 }
 
-/// Rounded translucent iOS pill button.
-pub fn glass_button(ui: &mut egui::Ui, label: &str, accent: Option<Color32>) -> Response {
-    let (fill, stroke) = match accent {
-        Some(c) => (
-            rgba(c.r(), c.g(), c.b(), 44),
-            Stroke::new(1.0_f32, rgba(c.r(), c.g(), c.b(), 140)),
-        ),
-        None => (rgba(255, 255, 255, 16), Stroke::new(1.0_f32, rgba(255, 255, 255, 48))),
+/// Full-width LanAPP segmented preset bar (just like `Mini-Popup Flutuante | Modo Silencioso | Desligado`).
+pub fn segmented_bar<const N: usize>(
+    ui: &mut egui::Ui,
+    options: [(&str, &str); N],
+    active_idx: Option<usize>,
+    pal: &Palette,
+) -> Option<usize> {
+    let mut clicked = None;
+    let total_w = ui.available_width().max(240.0);
+    let pad = 4.0;
+    let seg_w = (total_w - pad * 2.0) / N as f32;
+    let h = 40.0;
+    let (bar_rect, _) = ui.allocate_exact_size(Vec2::new(total_w, h), Sense::hover());
+
+    let p = ui.painter();
+    let outer_cr = CornerRadius::same(12);
+    p.rect_filled(bar_rect, outer_cr, pal.seg_track);
+    p.rect_stroke(bar_rect, outer_cr, Stroke::new(1.0_f32, pal.border), StrokeKind::Inside);
+
+    for (i, (label, _sub)) in options.iter().enumerate() {
+        let seg_rect = Rect::from_min_size(
+            Pos2::new(bar_rect.left() + pad + seg_w * i as f32, bar_rect.top() + pad),
+            Vec2::new(seg_w, h - pad * 2.0),
+        );
+        let resp = ui.interact(seg_rect, ui.id().with(("seg_bar", i)), Sense::click());
+        let is_active = active_idx == Some(i);
+        let seg_cr = CornerRadius::same(9);
+
+        if is_active {
+            p.rect_filled(seg_rect.translate(Vec2::new(0.0, 1.5)), seg_cr, pal.shadow);
+            p.rect_filled(seg_rect, seg_cr, pal.seg_active);
+            p.rect_stroke(seg_rect, seg_cr, Stroke::new(1.0_f32, pal.border), StrokeKind::Inside);
+            // Crisp painted dot indicator (never a missing Unicode glyph!)
+            let dot_pos = Pos2::new(seg_rect.left() + 14.0, seg_rect.center().y);
+            p.circle_filled(dot_pos, 3.6, pal.accent_rust);
+        } else if resp.hovered() {
+            p.rect_filled(seg_rect, seg_cr, rgba(120, 120, 128, 22));
+        }
+
+        p.text(
+            seg_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            *label,
+            egui::FontId::proportional(12.6),
+            if is_active { pal.text } else { pal.muted },
+        );
+
+        if resp.clicked() {
+            clicked = Some(i);
+        }
+    }
+    clicked
+}
+
+/// Apple iOS-style pill toggle switch (matches LanAPP green switch!).
+pub fn ios_toggle(ui: &mut egui::Ui, on: bool, pal: &Palette) -> Response {
+    let size = Vec2::new(42.0, 24.0);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let p = ui.painter();
+    let track_col = if on { pal.accent_green } else { pal.track_bg };
+    p.rect_filled(rect, CornerRadius::same(12), track_col);
+    let knob_x = if on {
+        rect.right() - 12.0
+    } else {
+        rect.left() + 12.0
     };
-    let btn = egui::Button::new(RichText::new(label).size(11.6).strong().color(TEXT_PRIMARY))
+    let knob_c = Pos2::new(knob_x, rect.center().y);
+    p.circle_filled(knob_c + Vec2::new(0.0, 1.0), 9.5, rgba(0, 0, 0, 32));
+    p.circle_filled(knob_c, 9.5, Color32::WHITE);
+    resp
+}
+
+/// Clean rounded pill button matching LanAPP `.pill-btn`.
+pub fn pill_button(
+    ui: &mut egui::Ui,
+    label: &str,
+    accent: Option<Color32>,
+    pal: &Palette,
+) -> Response {
+    let (fill, stroke, text_col) = match accent {
+        Some(c) => (
+            rgba(c.r(), c.g(), c.b(), if pal.dark { 36 } else { 22 }),
+            Stroke::new(1.0_f32, rgba(c.r(), c.g(), c.b(), 100)),
+            if pal.dark { pal.text } else { c },
+        ),
+        None => (pal.surface, Stroke::new(1.0_f32, pal.border), pal.text),
+    };
+    ui.add(
+        egui::Button::new(RichText::new(label).size(12.0).strong().color(text_col))
+            .fill(fill)
+            .stroke(stroke)
+            .corner_radius(CornerRadius::same(10)),
+    )
+}
+
+/// Crisp status pill with painted circle dot.
+pub fn status_pill(ui: &mut egui::Ui, label: &str, color: Color32, pal: &Palette) {
+    let fill = rgba(color.r(), color.g(), color.b(), if pal.dark { 34 } else { 24 });
+    let border = rgba(color.r(), color.g(), color.b(), if pal.dark { 96 } else { 78 });
+    let text_col = if pal.dark { pal.text } else { color };
+    Frame::new()
         .fill(fill)
-        .stroke(stroke)
-        .corner_radius(CornerRadius::same(14));
-    ui.add(btn)
+        .stroke(Stroke::new(1.0_f32, border))
+        .corner_radius(CornerRadius::same(20))
+        .inner_margin(Margin::symmetric(10, 5))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let (dot_rect, _) = ui.allocate_exact_size(Vec2::splat(7.0), Sense::hover());
+                ui.painter().circle_filled(dot_rect.center(), 3.2, color);
+                ui.label(RichText::new(label).size(11.6).strong().color(text_col));
+            });
+        });
 }
