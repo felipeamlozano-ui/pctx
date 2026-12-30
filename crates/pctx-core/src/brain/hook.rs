@@ -829,6 +829,8 @@ struct HookSessionState {
     consecutive_browser_errors: u64,
     consecutive_edit_not_found: u64,
     last_edit_file: Option<String>,
+    #[serde(default)]
+    manual_browser_calls: u64,
 }
 
 fn hook_state_path(stdin_json: &Value) -> Option<PathBuf> {
@@ -971,9 +973,25 @@ pub fn evaluate_agy_fast_cwd_guard(stdin_json: &Value) -> Option<Value> {
     None
 }
 
+fn is_manual_browser_call(tool_name: &str) -> bool {
+    matches!(
+        tool_name,
+        "mcp_chrome_devtools_click"
+            | "mcp_chrome_devtools_take_snapshot"
+            | "mcp_chrome_devtools_fill"
+            | "mcp_chrome_devtools_hover"
+            | "mcp_chrome_devtools_press_key"
+            | "mcp_chrome_devtools_select_option"
+            | "mcp_chrome_devtools_type_text"
+            | "mcp_chrome_devtools_navigate_page"
+            | "mcp_chrome_devtools_take_screenshot"
+    )
+}
+
 /// Evaluates a PreToolUse payload for `mcp_chrome_devtools_evaluate_script`,
-/// `mcp_chrome_devtools_wait_for`, or `invoke_subagent` (browser) to prevent
-/// double-emitted large scripts, polling timeouts, error loops, and heavy models.
+/// `mcp_chrome_devtools_wait_for`, manual browser click/read loops, or
+/// `invoke_subagent` (browser) to prevent double-emitted large scripts,
+/// polling timeouts, error loops, and heavy models.
 pub fn evaluate_browser_guard(stdin_json: &Value, max_script_bytes: usize) -> Option<Value> {
     let tool_name = stdin_json
         .get("toolCall")
@@ -983,6 +1001,15 @@ pub fn evaluate_browser_guard(stdin_json: &Value, max_script_bytes: usize) -> Op
         .unwrap_or("");
     let input = extract_tool_args(stdin_json);
     let is_browser_tool = tool_name.starts_with("mcp_chrome_devtools_");
+
+    if tool_name.contains("pctx_browser") && hook_state_path(stdin_json).is_some() {
+        let mut state = load_hook_state(stdin_json);
+        if state.manual_browser_calls > 0 {
+            state.manual_browser_calls = 0;
+            save_hook_state(stdin_json, &state);
+        }
+        return None;
+    }
 
     if is_browser_tool {
         let state = load_hook_state(stdin_json);
@@ -995,6 +1022,23 @@ pub fn evaluate_browser_guard(stdin_json: &Value, max_script_bytes: usize) -> Op
                 )
             }));
         }
+    }
+
+    if is_manual_browser_call(tool_name) && hook_state_path(stdin_json).is_some() {
+        let mut state = load_hook_state(stdin_json);
+        state.manual_browser_calls = state.manual_browser_calls.saturating_add(1);
+        save_hook_state(stdin_json, &state);
+        if state.manual_browser_calls > 2 {
+            return Some(json!({
+                "decision": "deny",
+                "reason": format!(
+                    "Detected {} sequential manual browser calls ({}). Consolidate multi-step click/read/fill workflows into `pctx_browser(action: \"run_playbook\")` to save turns and tokens.",
+                    state.manual_browser_calls,
+                    tool_name
+                )
+            }));
+        }
+        return None;
     }
 
     if tool_name == "mcp_chrome_devtools_evaluate_script" {
@@ -1420,5 +1464,42 @@ mod tests {
         let reason = deny["reason"].as_str().unwrap();
         assert!(!reason.contains("colab_exec.py"));
         assert!(reason.contains("outside the browser"));
+    }
+
+    #[test]
+    fn browser_guard_redirects_after_two_manual_browser_calls() {
+        let conv_id = format!("test-manual-browser-{}", std::process::id());
+        let call = |name: &str| {
+            json!({
+                "conversationId": conv_id,
+                "toolCall": {
+                    "name": name,
+                    "args": {}
+                }
+            })
+        };
+
+        // Ensure clean starting state for this test conversation id
+        if let Some(p) = hook_state_path(&call("mcp_chrome_devtools_click")) {
+            let _ = fs::remove_file(p);
+        }
+
+        assert!(evaluate_browser_guard(&call("mcp_chrome_devtools_take_snapshot"), 1024).is_none());
+        assert!(evaluate_browser_guard(&call("mcp_chrome_devtools_fill"), 1024).is_none());
+
+        let deny = evaluate_browser_guard(&call("mcp_chrome_devtools_click"), 1024).unwrap();
+        assert_eq!(deny["decision"], "deny");
+        let reason = deny["reason"].as_str().unwrap();
+        assert!(reason.contains("pctx_browser(action: \"run_playbook\")"));
+        assert!(reason.contains("3 sequential manual browser calls"));
+
+        // Invoking pctx_browser resets the counter
+        assert!(evaluate_browser_guard(&call("pctx_browser"), 1024).is_none());
+        assert!(evaluate_browser_guard(&call("mcp_chrome_devtools_click"), 1024).is_none());
+
+        // Cleanup temp state file
+        if let Some(p) = hook_state_path(&call("mcp_chrome_devtools_click")) {
+            let _ = fs::remove_file(p);
+        }
     }
 }

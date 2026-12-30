@@ -1,8 +1,11 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+
 use rusqlite::Connection;
 
 use crate::types::{PctxError, Result};
 
-pub const SCHEMA_VERSION: i32 = 4;
+pub const SCHEMA_VERSION: i32 = 5;
 
 pub fn apply_readonly_pragmas(conn: &Connection) -> Result<()> {
     conn.execute_batch(
@@ -13,6 +16,62 @@ pub fn apply_readonly_pragmas(conn: &Connection) -> Result<()> {
         "#,
     )
     .map_err(|e| PctxError::Config(format!("sqlite readonly pragmas failed: {e}")))
+}
+
+fn backup_v4_path(db_path: &Path) -> PathBuf {
+    let mut os = db_path.as_os_str().to_os_string();
+    os.push(".v4.bak");
+    PathBuf::from(os)
+}
+
+fn backup_v4_file_atomic(db_path: &Path) -> Result<PathBuf> {
+    let bak_path = backup_v4_path(db_path);
+    if bak_path.exists() {
+        return Ok(bak_path);
+    }
+    let mut tmp_os = bak_path.as_os_str().to_os_string();
+    tmp_os.push(".tmp");
+    let tmp_path = PathBuf::from(tmp_os);
+    fs::copy(db_path, &tmp_path).map_err(|e| {
+        PctxError::Config(format!(
+            "failed to copy v4 backup {} -> {}: {e}",
+            db_path.display(),
+            tmp_path.display()
+        ))
+    })?;
+    fs::rename(&tmp_path, &bak_path).map_err(|e| {
+        let _ = fs::remove_file(&tmp_path);
+        PctxError::Config(format!(
+            "failed to atomically rename v4 backup {} -> {}: {e}",
+            tmp_path.display(),
+            bak_path.display()
+        ))
+    })?;
+    Ok(bak_path)
+}
+
+/// If `db_path` exists and has `PRAGMA user_version == 4`, atomically copies it
+/// to `<db_path>.v4.bak` (after checkpointing WAL) before migrating to v5.
+/// Returns `Ok(Some(backup_path))` if a v4 backup was created/present, `Ok(None)` otherwise.
+pub fn migrate_v4_to_v5_with_backup(db_path: &Path) -> Result<Option<PathBuf>> {
+    if !db_path.exists() {
+        return Ok(None);
+    }
+    let conn = Connection::open(db_path)
+        .map_err(|e| PctxError::Config(format!("failed to open {}: {e}", db_path.display())))?;
+    let ver: i32 = conn
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap_or(0);
+    if ver == 4 {
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        let bak_path = backup_v4_file_atomic(db_path)?;
+        init_schema(&conn)?;
+        return Ok(Some(bak_path));
+    }
+    if ver < SCHEMA_VERSION {
+        init_schema(&conn)?;
+    }
+    Ok(None)
 }
 
 pub fn init_schema(conn: &Connection) -> Result<()> {
@@ -30,6 +89,16 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
         .unwrap_or(0);
     if ver >= SCHEMA_VERSION {
         return Ok(());
+    }
+
+    if ver == 4 {
+        if let Some(raw_path) = conn.path() {
+            let db_path = Path::new(raw_path);
+            if !raw_path.is_empty() && db_path.exists() {
+                let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+                let _ = backup_v4_file_atomic(db_path)?;
+            }
+        }
     }
 
     conn.execute_batch(
@@ -264,6 +333,36 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
         CREATE INDEX IF NOT EXISTS idx_graph_edges_to_symbol ON graph_edges(to_symbol);
         CREATE INDEX IF NOT EXISTS idx_graph_edges_kind ON graph_edges(kind);
 
+        CREATE TABLE IF NOT EXISTS browser_recipes (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL UNIQUE,
+            url_pattern TEXT NOT NULL,
+            steps_json TEXT NOT NULL,
+            fallbacks_json TEXT NOT NULL DEFAULT '[]',
+            success_count INTEGER NOT NULL DEFAULT 0,
+            fail_count INTEGER NOT NULL DEFAULT 0,
+            last_used_at INTEGER
+        );
+
+        CREATE TABLE IF NOT EXISTS swarm_sessions (
+            session_id TEXT PRIMARY KEY,
+            workspace_slug TEXT NOT NULL,
+            dag_json TEXT NOT NULL,
+            current_epoch INTEGER NOT NULL DEFAULT 0,
+            status TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS semantic_embeddings (
+            entity_type TEXT NOT NULL,
+            entity_id TEXT NOT NULL,
+            model_id TEXT NOT NULL,
+            vector_blob BLOB NOT NULL,
+            content_hash TEXT NOT NULL,
+            PRIMARY KEY (entity_type, entity_id, model_id)
+        );
+
         COMMIT;
         "#,
     )
@@ -309,4 +408,154 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
         .map_err(|e| PctxError::Config(format!("set user_version failed: {e}")))?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn table_exists(conn: &Connection, name: &str) -> bool {
+        conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+            [name],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or(0)
+            > 0
+    }
+
+    fn create_v4_db(path: &Path) {
+        let conn = Connection::open(path).unwrap();
+        conn.execute_batch(
+            r#"
+            CREATE TABLE memories_meta (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                workspace TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                category TEXT NOT NULL,
+                title TEXT NOT NULL,
+                summary TEXT NOT NULL,
+                related_files TEXT NOT NULL,
+                git_head TEXT NOT NULL,
+                file_hashes TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL,
+                search_tokens TEXT NOT NULL,
+                scope TEXT NOT NULL DEFAULT 'core'
+            );
+            CREATE TABLE vault_docs (
+                path TEXT PRIMARY KEY,
+                doc_id TEXT NOT NULL,
+                scope TEXT NOT NULL,
+                doc_type TEXT NOT NULL,
+                role TEXT,
+                status TEXT,
+                priority INTEGER,
+                updated_at TEXT,
+                mtime INTEGER NOT NULL,
+                size INTEGER NOT NULL,
+                blake3 TEXT NOT NULL,
+                frontmatter_json TEXT NOT NULL,
+                summary TEXT NOT NULL
+            );
+            CREATE TABLE vault_tasks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                doc_path TEXT NOT NULL REFERENCES vault_docs(path) ON DELETE CASCADE,
+                line_num INTEGER NOT NULL,
+                task_id TEXT,
+                project TEXT NOT NULL DEFAULT '_default',
+                role TEXT NOT NULL,
+                status TEXT NOT NULL,
+                priority INTEGER NOT NULL DEFAULT 3,
+                text TEXT NOT NULL,
+                line_hash TEXT NOT NULL
+            );
+            INSERT INTO memories_meta (
+                workspace, session_id, category, title, summary, related_files,
+                git_head, file_hashes, created_at, updated_at, search_tokens, scope
+            ) VALUES (
+                'ws', 's1', 'decision', 'Keep v4 data', 'Important decision', '[]',
+                'abc123', '{}', 100, 200, 'keep v4 data', 'core'
+            );
+            INSERT INTO vault_docs (
+                path, doc_id, scope, doc_type, role, status, priority, updated_at,
+                mtime, size, blake3, frontmatter_json, summary
+            ) VALUES (
+                'tasks/todo.md', 'doc1', 'project', 'tasks', 'dev', 'open', 1, '2026-01-01',
+                100, 42, 'deadbeef', '{}', 'Tasks doc'
+            );
+            INSERT INTO vault_tasks (
+                doc_path, line_num, task_id, project, role, status, priority, text, line_hash
+            ) VALUES (
+                'tasks/todo.md', 10, 'T-1', 'pctx', 'dev', 'todo', 1, 'Migrate schema cleanly', 'h1'
+            );
+            PRAGMA user_version = 4;
+            "#,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn migrates_v4_to_v5_with_backup_and_zero_data_loss() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "pctx_schema_v4_to_v5_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("brain.db");
+        create_v4_db(&db_path);
+
+        let bak_path = migrate_v4_to_v5_with_backup(&db_path)
+            .unwrap()
+            .expect("expected v4 backup path to be returned");
+        assert_eq!(bak_path, dir.join("brain.db.v4.bak"));
+        assert!(bak_path.exists());
+
+        // Backup preserves original v4 user_version and rows
+        let bak_conn = Connection::open(&bak_path).unwrap();
+        let bak_ver: i32 = bak_conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(bak_ver, 4);
+        assert!(!table_exists(&bak_conn, "browser_recipes"));
+        drop(bak_conn);
+
+        // Migrated DB is at v5 with all 3 new tables and all v4 rows intact
+        let conn = Connection::open(&db_path).unwrap();
+        let ver: i32 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver, SCHEMA_VERSION);
+        assert_eq!(SCHEMA_VERSION, 5);
+
+        assert!(table_exists(&conn, "browser_recipes"));
+        assert!(table_exists(&conn, "swarm_sessions"));
+        assert!(table_exists(&conn, "semantic_embeddings"));
+
+        let mem_title: String = conn
+            .query_row("SELECT title FROM memories_meta WHERE session_id = 's1'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(mem_title, "Keep v4 data");
+
+        let task_text: String = conn
+            .query_row("SELECT text FROM vault_tasks WHERE task_id = 'T-1'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(task_text, "Migrate schema cleanly");
+        drop(conn);
+
+        // Re-running migration on v5 DB is a no-op
+        assert!(migrate_v4_to_v5_with_backup(&db_path).unwrap().is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
