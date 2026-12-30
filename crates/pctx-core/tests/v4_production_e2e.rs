@@ -50,22 +50,32 @@ impl Drop for TempWorkspace {
 }
 
 struct HomeGuard {
-    previous: Option<std::ffi::OsString>,
+    prev_home: Option<std::ffi::OsString>,
+    prev_userprofile: Option<std::ffi::OsString>,
 }
 
 impl HomeGuard {
     fn set(path: &Path) -> Self {
-        let previous = std::env::var_os("HOME");
+        let prev_home = std::env::var_os("HOME");
+        let prev_userprofile = std::env::var_os("USERPROFILE");
         std::env::set_var("HOME", path);
-        Self { previous }
+        std::env::set_var("USERPROFILE", path);
+        Self {
+            prev_home,
+            prev_userprofile,
+        }
     }
 }
 
 impl Drop for HomeGuard {
     fn drop(&mut self) {
-        match &self.previous {
+        match &self.prev_home {
             Some(v) => std::env::set_var("HOME", v),
             None => std::env::remove_var("HOME"),
+        }
+        match &self.prev_userprofile {
+            Some(v) => std::env::set_var("USERPROFILE", v),
+            None => std::env::remove_var("USERPROFILE"),
         }
     }
 }

@@ -65,6 +65,7 @@ fn new_app_state(workspace: PathBuf, rules_dir: PathBuf, session_token: String) 
 
 fn generate_session_token() -> String {
     let mut hasher = blake3::Hasher::new();
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut buf = [0u8; 32];
     #[cfg(unix)]
     {
@@ -2490,7 +2491,6 @@ mod tests {
     async fn raw_http(addr: std::net::SocketAddr, req: &str) -> String {
         let mut stream = TcpStream::connect(addr).await.unwrap();
         stream.write_all(req.as_bytes()).await.unwrap();
-        stream.shutdown().await.unwrap();
         let mut resp = String::new();
         stream.read_to_string(&mut resp).await.unwrap();
         resp
