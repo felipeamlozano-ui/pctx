@@ -685,6 +685,9 @@ fn main() {
                             }
                         }
                     }
+                    println!(
+                        "note       : model download/cache/SHA-256 is active; native onnx/slm inference (ort / llama-cpp-2) arrives in v4.1"
+                    );
                 }
                 SidecarCommand::Pull { model } => {
                     if let Some(id) = model {

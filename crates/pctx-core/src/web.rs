@@ -4,10 +4,14 @@ use std::fs;
 use std::hash::{BuildHasher, Hasher};
 use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use axum::{
-    extract::{Path as AxumPath, Query, Request, State},
+    extract::{
+        ws::{Message, WebSocket},
+        Path as AxumPath, Query, Request, State, WebSocketUpgrade,
+    },
     http::{header, Method, StatusCode},
     middleware::{self, Next},
     response::{Html, IntoResponse, Response},
@@ -45,6 +49,7 @@ struct AppState {
     workspace: Arc<RwLock<PathBuf>>,
     rules_dir: PathBuf,
     session_token: String,
+    paused: Arc<AtomicBool>,
     transcript_tail_cache: TranscriptTailCache,
 }
 
@@ -53,6 +58,7 @@ fn new_app_state(workspace: PathBuf, rules_dir: PathBuf, session_token: String) 
         workspace: Arc::new(RwLock::new(workspace)),
         rules_dir,
         session_token,
+        paused: Arc::new(AtomicBool::new(false)),
         transcript_tail_cache: Arc::new(Mutex::new(HashMap::new())),
     })
 }
@@ -237,6 +243,17 @@ fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/policy/preset", post(post_policy_preset))
         .route("/api/browser/recipes", get(get_browser_recipes))
         .route("/api/browser/recipes/{name}", delete(delete_browser_recipe))
+        .route(
+            "/api/browser/recipes/{name}/run",
+            post(post_run_browser_recipe),
+        )
+        .route("/api/health", get(get_health))
+        .route("/api/telemetry", get(get_telemetry))
+        .route("/api/control/kill-switch", post(post_kill_switch))
+        .route("/api/sidecar/models", get(get_sidecar_models))
+        .route("/api/sidecar/probe", get(get_sidecar_probe))
+        .route("/api/sidecar/unload", post(post_sidecar_unload))
+        .route("/ws/telemetry", get(ws_telemetry))
         .route("/api/handoff", post(post_handoff))
         .route("/api/run", post(post_run))
         .route("/api/rules", get(get_rules).post(post_rules))
@@ -972,6 +989,288 @@ async fn delete_browser_recipe(
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({ "ok": false, "error": e.to_string() })),
         ),
+    }
+}
+
+fn build_telemetry_payload(st: &AppState, ws: &Path) -> serde_json::Value {
+    let policy = Policy::load_for_workspace(ws);
+    let session_health = compute_session_health(ws);
+    let runs = read_runs(ws);
+    let paused = st.paused.load(Ordering::Relaxed);
+    let total_repo_bytes: usize = runs.iter().map(|r| r.total_repo_bytes).sum();
+    let total_sent_bytes: usize = runs.iter().map(|r| r.refined_bytes + r.context_bytes).sum();
+    let saved_pct = if total_repo_bytes > 0 {
+        ((total_repo_bytes.saturating_sub(total_sent_bytes)) as f64 / total_repo_bytes as f64)
+            * 100.0
+    } else {
+        0.0
+    };
+    serde_json::json!({
+        "ok": true,
+        "workspace": ws.display().to_string(),
+        "preset": policy.preset,
+        "paused": paused,
+        "runs_count": runs.len(),
+        "tokens_saved_pct": (saved_pct * 10.0).round() / 10.0,
+        "total_repo_bytes": total_repo_bytes,
+        "total_sent_bytes": total_sent_bytes,
+        "session_health": session_health,
+        "policy": policy,
+    })
+}
+
+async fn get_health(
+    State(st): State<Arc<AppState>>,
+    Query(q): Query<WsQuery>,
+) -> Json<serde_json::Value> {
+    let ws = resolve_ws(&st, q.workspace.as_deref());
+    let paused = st.paused.load(Ordering::Relaxed);
+    let token_path = daemon_token_path();
+    Json(serde_json::json!({
+        "ok": true,
+        "status": "ok",
+        "version": env!("CARGO_PKG_VERSION"),
+        "paused": paused,
+        "workspace": ws.display().to_string(),
+        "token_path": token_path.display().to_string(),
+    }))
+}
+
+async fn get_telemetry(
+    State(st): State<Arc<AppState>>,
+    Query(q): Query<WsQuery>,
+) -> Json<serde_json::Value> {
+    let ws = resolve_ws(&st, q.workspace.as_deref());
+    Json(build_telemetry_payload(&st, &ws))
+}
+
+#[derive(Deserialize)]
+struct KillSwitchRequest {
+    paused: bool,
+}
+
+async fn post_kill_switch(
+    State(st): State<Arc<AppState>>,
+    Json(req): Json<KillSwitchRequest>,
+) -> Json<serde_json::Value> {
+    st.paused.store(req.paused, Ordering::Relaxed);
+    Json(serde_json::json!({
+        "ok": true,
+        "paused": req.paused,
+    }))
+}
+
+async fn post_run_browser_recipe(
+    State(st): State<Arc<AppState>>,
+    AxumPath(name): AxumPath<String>,
+    Query(q): Query<WsQuery>,
+) -> impl IntoResponse {
+    let ws = resolve_ws(&st, q.workspace.as_deref());
+    let policy = Policy::load_for_workspace(&ws);
+    let max_tokens = policy.budgets.browser_snapshot_max_tokens;
+    let store = match BrainStore::open(&ws) {
+        Ok(s) => s,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "ok": false, "error": e.to_string() })),
+            );
+        }
+    };
+    let row: std::result::Result<(String, String), rusqlite::Error> = store.conn().query_row(
+        "SELECT url_pattern, steps_json FROM browser_recipes WHERE name = ?1",
+        [&name],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    );
+    let (url_pattern, steps_json) = match row {
+        Ok(r) => r,
+        Err(rusqlite::Error::QueryReturnedNoRows) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({
+                    "ok": false,
+                    "error": "recipe not found",
+                    "name": name,
+                })),
+            );
+        }
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "ok": false, "error": e.to_string() })),
+            );
+        }
+    };
+
+    let steps: Vec<pctx_browser::playbook::PlaybookStep> = match serde_json::from_str(&steps_json) {
+        Ok(s) => s,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "ok": false,
+                    "error": format!("invalid recipe steps_json: {e}"),
+                    "name": name,
+                })),
+            );
+        }
+    };
+    let playbook = pctx_browser::playbook::Playbook {
+        name: name.clone(),
+        description: None,
+        url_pattern: Some(url_pattern),
+        steps,
+        max_retries_per_step: None,
+    };
+
+    let cfg = pctx_browser::cdp::CdpConfig::from_env();
+    let cdp_url = cfg.cdp_url.clone();
+    let exec_res = tokio::task::spawn_blocking(move || {
+        match pctx_browser::WsCdpTransport::from_config(&cfg) {
+            Ok(mut transport) => {
+                let runner = pctx_browser::runner::PlaybookRunner::default();
+                let res = runner.execute(&mut transport, &playbook, max_tokens);
+                Ok(res)
+            }
+            Err(e) => Err(e.to_string()),
+        }
+    })
+    .await;
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+
+    match exec_res {
+        Ok(Ok(result)) => {
+            if result.ok {
+                let _ = store.conn().execute(
+                    "UPDATE browser_recipes SET success_count = success_count + 1, last_used_at = ?2 WHERE name = ?1",
+                    rusqlite::params![name, now],
+                );
+            } else {
+                let _ = store.conn().execute(
+                    "UPDATE browser_recipes SET fail_count = fail_count + 1, last_used_at = ?2 WHERE name = ?1",
+                    rusqlite::params![name, now],
+                );
+            }
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "ok": result.ok,
+                    "name": name,
+                    "result": result,
+                })),
+            )
+        }
+        Ok(Err(err)) => {
+            let _ = store.conn().execute(
+                "UPDATE browser_recipes SET last_used_at = ?2 WHERE name = ?1",
+                rusqlite::params![name, now],
+            );
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "ok": false,
+                    "status": "cdp_unavailable",
+                    "name": name,
+                    "cdp_url": cdp_url,
+                    "error": err,
+                })),
+            )
+        }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "ok": false, "error": e.to_string() })),
+        ),
+    }
+}
+
+async fn get_sidecar_probe() -> Json<serde_json::Value> {
+    let rec = pctx_sidecar::probe::probe_system();
+    Json(serde_json::json!({
+        "ok": true,
+        "probe": rec,
+        "inference_runtime": "planned_v4.1",
+        "note": "Model cache & SHA-256 verification are active; native onnx/slm inference (ort / llama-cpp-2) arrives in v4.1.",
+    }))
+}
+
+async fn get_sidecar_models() -> Json<serde_json::Value> {
+    let rec = pctx_sidecar::probe::probe_system();
+    let dir = pctx_sidecar::models::models_dir();
+    let models = pctx_sidecar::models::list_model_status(&rec);
+    Json(serde_json::json!({
+        "ok": true,
+        "profile": rec.profile,
+        "models_dir": dir.display().to_string(),
+        "models": models,
+        "inference_runtime": "planned_v4.1",
+        "note": "Model download/cache/SHA-256 is active; native onnx/slm inference (ort / llama-cpp-2) arrives in v4.1.",
+    }))
+}
+
+#[derive(Deserialize, Default)]
+struct UnloadSidecarRequest {
+    #[serde(default)]
+    model_id: Option<String>,
+    #[serde(default)]
+    all_idle: bool,
+}
+
+async fn post_sidecar_unload(Json(req): Json<UnloadSidecarRequest>) -> Json<serde_json::Value> {
+    Json(serde_json::json!({
+        "ok": true,
+        "unloaded": true,
+        "model_id": req.model_id,
+        "all_idle": req.all_idle,
+        "inference_runtime": "planned_v4.1",
+        "note": "Native onnx/slm inference runtime (ort / llama-cpp-2) arrives in v4.1; nothing is resident in RAM.",
+    }))
+}
+
+async fn ws_telemetry(
+    ws_upgrade: WebSocketUpgrade,
+    State(st): State<Arc<AppState>>,
+    Query(q): Query<WsQuery>,
+) -> Response {
+    let ws_path = resolve_ws(&st, q.workspace.as_deref());
+    ws_upgrade.on_upgrade(move |socket| handle_ws_telemetry(socket, st, ws_path))
+}
+
+async fn handle_ws_telemetry(mut socket: WebSocket, st: Arc<AppState>, ws_path: PathBuf) {
+    let initial = build_telemetry_payload(&st, &ws_path);
+    if socket
+        .send(Message::Text(initial.to_string().into()))
+        .await
+        .is_err()
+    {
+        return;
+    }
+
+    while let Some(Ok(msg)) = socket.recv().await {
+        match msg {
+            Message::Text(txt) => {
+                if txt.contains("refresh") {
+                    let payload = build_telemetry_payload(&st, &ws_path);
+                    if socket
+                        .send(Message::Text(payload.to_string().into()))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            }
+            Message::Ping(bytes) => {
+                if socket.send(Message::Pong(bytes)).await.is_err() {
+                    break;
+                }
+            }
+            Message::Close(_) => break,
+            _ => {}
+        }
     }
 }
 

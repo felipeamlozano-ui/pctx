@@ -39,6 +39,12 @@ struct DaemonConfig {
 }
 
 fn daemon_token_path() -> PathBuf {
+    #[cfg(windows)]
+    let home = env::var_os("USERPROFILE")
+        .or_else(|| env::var_os("HOME"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    #[cfg(not(windows))]
     let home = env::var_os("HOME")
         .or_else(|| env::var_os("USERPROFILE"))
         .map(PathBuf::from)

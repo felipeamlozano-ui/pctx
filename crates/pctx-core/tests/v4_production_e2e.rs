@@ -542,5 +542,117 @@ async fn e2e_daemon_token_handshake_and_policy_persistence() {
         PolicyPreset::Fortress
     );
 
+    // 4. GET /api/health
+    let health = send_http(
+        port,
+        &format!("GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"),
+    )
+    .await;
+    assert_eq!(http_status(&health), 200, "health:\n{health}");
+    assert!(health.contains("\"status\":\"ok\""));
+
+    // 5. GET /api/telemetry
+    let telem = send_http(
+        port,
+        &format!(
+            "GET /api/telemetry HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .await;
+    assert_eq!(http_status(&telem), 200, "telemetry:\n{telem}");
+    assert!(telem.contains("\"preset\":\"fortress\""));
+
+    // 6. POST /api/control/kill-switch (403 without token, 200 with token, reflected in /api/health)
+    let ks_body = r#"{"paused":true}"#;
+    let ks_no_tok = format!(
+        "POST /api/control/kill-switch HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ks_body}",
+        ks_body.len()
+    );
+    assert_eq!(http_status(&send_http(port, &ks_no_tok).await), 403);
+    let ks_ok = format!(
+        "POST /api/control/kill-switch HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nX-Pctx-Token: {token}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ks_body}",
+        ks_body.len()
+    );
+    let ks_resp = send_http(port, &ks_ok).await;
+    assert_eq!(http_status(&ks_resp), 200, "kill-switch:\n{ks_resp}");
+    assert!(ks_resp.contains("\"paused\":true"));
+    let health_paused = send_http(
+        port,
+        &format!("GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"),
+    )
+    .await;
+    assert!(health_paused.contains("\"paused\":true"));
+
+    // 7. POST /api/browser/recipes/{name}/run (403 without token, 404 missing recipe)
+    let run_no_tok = format!(
+        "POST /api/browser/recipes/missing/run HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+    );
+    assert_eq!(http_status(&send_http(port, &run_no_tok).await), 403);
+    let run_missing = format!(
+        "POST /api/browser/recipes/missing/run HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nX-Pctx-Token: {token}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+    );
+    let run_missing_resp = send_http(port, &run_missing).await;
+    assert_eq!(
+        http_status(&run_missing_resp),
+        404,
+        "missing recipe:\n{run_missing_resp}"
+    );
+
+    // 8. GET /api/sidecar/probe & GET /api/sidecar/models & POST /api/sidecar/unload
+    let probe = send_http(
+        port,
+        &format!(
+            "GET /api/sidecar/probe HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .await;
+    assert_eq!(http_status(&probe), 200, "probe:\n{probe}");
+    assert!(probe.contains("\"inference_runtime\":\"planned_v4.1\""));
+
+    let models = send_http(
+        port,
+        &format!(
+            "GET /api/sidecar/models HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .await;
+    assert_eq!(http_status(&models), 200, "models:\n{models}");
+    assert!(models.contains("\"models\":["));
+    assert!(models.contains("\"inference_runtime\":\"planned_v4.1\""));
+
+    let unload_body = r#"{"all_idle":true}"#;
+    let unload_no_tok = format!(
+        "POST /api/sidecar/unload HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{unload_body}",
+        unload_body.len()
+    );
+    assert_eq!(http_status(&send_http(port, &unload_no_tok).await), 403);
+    let unload_ok = format!(
+        "POST /api/sidecar/unload HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nX-Pctx-Token: {token}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{unload_body}",
+        unload_body.len()
+    );
+    let unload_resp = send_http(port, &unload_ok).await;
+    assert_eq!(http_status(&unload_resp), 200, "unload:\n{unload_resp}");
+    assert!(unload_resp.contains("\"unloaded\":true"));
+
+    // 9. GET /ws/telemetry WebSocket handshake (101 Switching Protocols + initial JSON frame)
+    let mut ws_stream = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect ws");
+    let ws_req = format!(
+        "GET /ws/telemetry HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    );
+    ws_stream
+        .write_all(ws_req.as_bytes())
+        .await
+        .expect("write ws upgrade");
+    let mut ws_buf = vec![0u8; 4096];
+    let n = ws_stream.read(&mut ws_buf).await.expect("read ws response");
+    let ws_head = String::from_utf8_lossy(&ws_buf[..n]);
+    assert!(
+        ws_head.contains("101 Switching Protocols"),
+        "expected 101 Switching Protocols, got:\n{ws_head}"
+    );
+    drop(ws_stream);
+
     server.abort();
 }
