@@ -1,12 +1,16 @@
+use std::collections::hash_map::RandomState;
 use std::collections::BTreeMap;
 use std::fs;
+use std::hash::{BuildHasher, Hasher};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
 use axum::{
-    extract::{Query, State},
-    http::StatusCode,
-    response::{Html, IntoResponse},
+    extract::{Query, Request, State},
+    http::{header, Method, StatusCode},
+    middleware::{self, Next},
+    response::{Html, IntoResponse, Response},
     routing::{get, post},
     Json, Router,
 };
@@ -22,6 +26,119 @@ use crate::types::{Ctx, Result, RunMetric};
 struct AppState {
     workspace: Arc<RwLock<PathBuf>>,
     rules_dir: PathBuf,
+    session_token: String,
+}
+
+fn generate_session_token() -> String {
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = [0u8; 32];
+    #[cfg(unix)]
+    {
+        if let Ok(mut f) = fs::File::open("/dev/urandom") {
+            use std::io::Read;
+            let _ = f.read_exact(&mut buf);
+        }
+    }
+    hasher.update(&buf);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    hasher.update(&nanos.to_le_bytes());
+    hasher.update(&std::process::id().to_le_bytes());
+    let rs = RandomState::new();
+    let mut h = rs.build_hasher();
+    h.write_u64(nanos as u64);
+    hasher.update(&h.finish().to_le_bytes());
+    hasher.finalize().to_hex().to_string()
+}
+
+fn is_allowed_origin(origin: &str) -> bool {
+    if origin == "tauri://localhost"
+        || origin == "http://127.0.0.1"
+        || origin == "http://localhost"
+    {
+        return true;
+    }
+    if let Some(rest) = origin.strip_prefix("http://127.0.0.1:") {
+        return !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit());
+    }
+    if let Some(rest) = origin.strip_prefix("http://localhost:") {
+        return !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit());
+    }
+    false
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+async fn csrf_guard(
+    State(st): State<Arc<AppState>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    if req.method() == Method::POST {
+        if let Some(origin) = req.headers().get(header::ORIGIN) {
+            let allowed = origin.to_str().map(is_allowed_origin).unwrap_or(false);
+            if !allowed {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(serde_json::json!({ "ok": false, "error": "forbidden origin" })),
+                )
+                    .into_response();
+            }
+        }
+        let provided = req
+            .headers()
+            .get("x-pctx-token")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        if provided.is_empty()
+            || !constant_time_eq(provided.as_bytes(), st.session_token.as_bytes())
+        {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({ "ok": false, "error": "invalid or missing X-Pctx-Token" })),
+            )
+                .into_response();
+        }
+    }
+    next.run(req).await
+}
+
+fn atomic_write_file(path: &Path, content: &str) -> std::io::Result<()> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+    let pid = std::process::id();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = parent.join(format!(".{fname}.{pid}.{nanos}.tmp"));
+    let mut file = fs::File::create(&tmp)?;
+    file.write_all(content.as_bytes())?;
+    file.sync_all()?;
+    drop(file);
+    #[cfg(windows)]
+    {
+        if path.exists() {
+            let _ = fs::remove_file(path);
+        }
+    }
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
 }
 
 fn resolve_ws(st: &AppState, q_ws: Option<&Path>) -> PathBuf {
@@ -49,13 +166,8 @@ struct RunRequest {
     artifact: Option<String>,
 }
 
-pub async fn serve_panel(workspace: PathBuf, rules_dir: PathBuf, port: u16) -> Result<()> {
-    record_recent_workspace(&workspace);
-    let state = Arc::new(AppState {
-        workspace: Arc::new(RwLock::new(workspace)),
-        rules_dir,
-    });
-    let app = Router::new()
+fn build_router(state: Arc<AppState>) -> Router {
+    Router::new()
         .route("/", get(index_html))
         .route("/api/workspaces", get(get_workspaces))
         .route("/api/workspaces/select", post(post_select_workspace))
@@ -68,7 +180,18 @@ pub async fn serve_panel(workspace: PathBuf, rules_dir: PathBuf, port: u16) -> R
         .route("/api/handoff", post(post_handoff))
         .route("/api/run", post(post_run))
         .route("/api/rules", get(get_rules).post(post_rules))
-        .with_state(state);
+        .layer(middleware::from_fn_with_state(state.clone(), csrf_guard))
+        .with_state(state)
+}
+
+pub async fn serve_panel(workspace: PathBuf, rules_dir: PathBuf, port: u16) -> Result<()> {
+    record_recent_workspace(&workspace);
+    let state = Arc::new(AppState {
+        workspace: Arc::new(RwLock::new(workspace)),
+        rules_dir,
+        session_token: generate_session_token(),
+    });
+    let app = build_router(state);
 
     let addr = format!("127.0.0.1:{port}");
     let listener = tokio::net::TcpListener::bind(&addr).await?;
@@ -77,8 +200,8 @@ pub async fn serve_panel(workspace: PathBuf, rules_dir: PathBuf, port: u16) -> R
     Ok(())
 }
 
-async fn index_html() -> Html<&'static str> {
-    Html(PANEL_HTML)
+async fn index_html(State(st): State<Arc<AppState>>) -> Html<String> {
+    Html(PANEL_HTML.replace("__PCTX_TOKEN__", &st.session_token))
 }
 
 fn read_runs(workspace: &std::path::Path) -> Vec<RunMetric> {
@@ -120,8 +243,9 @@ fn record_recent_workspace(ws: &Path) {
         let _ = fs::create_dir_all(parent);
     }
     let canon = ws.to_string_lossy().to_string();
+    let canon_key = norm_ws_key(ws);
     let mut list = load_recent_workspaces();
-    list.retain(|x| !x.eq_ignore_ascii_case(&canon));
+    list.retain(|x| norm_ws_key(Path::new(x)) != canon_key);
     list.insert(0, canon);
     list.truncate(20);
     if let Ok(json) = serde_json::to_string_pretty(&list) {
@@ -162,9 +286,19 @@ fn detect_project_marker(dir: &Path) -> Option<&'static str> {
 }
 
 fn norm_ws_key(p: &Path) -> String {
-    p.to_string_lossy()
-        .trim_end_matches(['\\', '/'])
-        .to_ascii_lowercase()
+    let s = p
+        .to_string_lossy()
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_string();
+    #[cfg(windows)]
+    {
+        s.to_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        s
+    }
 }
 
 async fn get_workspaces(State(st): State<Arc<AppState>>) -> Json<serde_json::Value> {
@@ -176,8 +310,8 @@ async fn get_workspaces(State(st): State<Arc<AppState>>) -> Json<serde_json::Val
             return;
         }
         let clean = p.to_string_lossy().trim_end_matches(['\\', '/']).to_string();
-        let lower = norm_ws_key(p);
-        if found.contains_key(&lower) {
+        let key = norm_ws_key(p);
+        if found.contains_key(&key) {
             return;
         }
         let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("workspace");
@@ -185,7 +319,7 @@ async fn get_workspaces(State(st): State<Arc<AppState>>) -> Json<serde_json::Val
         let has_pctx = p.join(".pctx").exists() || p.join("runs").exists();
         let has_git = p.join(".git").exists();
         found.insert(
-            lower,
+            key,
             serde_json::json!({
                 "name": name,
                 "path": clean,
@@ -202,16 +336,15 @@ async fn get_workspaces(State(st): State<Arc<AppState>>) -> Json<serde_json::Val
     }
 
     if let Some(h) = crate::paths::try_home_dir() {
-        for sub in [
-            "Desktop",
-            "Downloads",
-            "Documents",
-            "Projects",
-            "source\\repos",
-            "OneDrive\\Desktop",
-            "OneDrive\\Documents",
+        for root in [
+            h.join("Desktop"),
+            h.join("Downloads"),
+            h.join("Documents"),
+            h.join("Projects"),
+            h.join("source").join("repos"),
+            h.join("OneDrive").join("Desktop"),
+            h.join("OneDrive").join("Documents"),
         ] {
-            let root = h.join(sub);
             if let Ok(entries) = fs::read_dir(&root) {
                 for ent in entries.flatten().take(250) {
                     let p = ent.path();
@@ -225,11 +358,12 @@ async fn get_workspaces(State(st): State<Arc<AppState>>) -> Json<serde_json::Val
 
     let mut list: Vec<serde_json::Value> = found.into_values().collect();
     let active_str = active.to_string_lossy().to_string();
+    let active_key = norm_ws_key(&active);
     list.sort_by(|a, b| {
         let ap = a.get("path").and_then(|v| v.as_str()).unwrap_or("");
         let bp = b.get("path").and_then(|v| v.as_str()).unwrap_or("");
-        let a_act = ap.eq_ignore_ascii_case(&active_str);
-        let b_act = bp.eq_ignore_ascii_case(&active_str);
+        let a_act = norm_ws_key(Path::new(ap)) == active_key;
+        let b_act = norm_ws_key(Path::new(bp)) == active_key;
         b_act
             .cmp(&a_act)
             .then_with(|| {
@@ -380,7 +514,7 @@ async fn get_swarm(
                     Some((mtime, p))
                 })
                 .collect();
-            dirs.sort_by(|a, b| b.0.cmp(&a.0));
+            dirs.sort_by_key(|d| std::cmp::Reverse(d.0));
 
             for (_, p) in dirs.into_iter().take(12) {
                 let cid = p.file_name().and_then(|n| n.to_str()).unwrap_or("").to_string();
@@ -624,25 +758,23 @@ async fn post_rules(
             }
         }
     }
-    if let Err(e) = fs::write(st.rules_dir.join("profiles.toml"), &body.profiles) {
+    if let Err(e) = atomic_write_file(&st.rules_dir.join("profiles.toml"), &body.profiles) {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({ "ok": false, "error": e.to_string() })),
         );
     }
-    if let Err(e) = fs::write(st.rules_dir.join("filler.toml"), &body.filler) {
+    if let Err(e) = atomic_write_file(&st.rules_dir.join("filler.toml"), &body.filler) {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({ "ok": false, "error": e.to_string() })),
         );
     }
-    if !body.entities.trim().is_empty() {
-        if let Err(e) = fs::write(st.rules_dir.join("entities.toml"), &body.entities) {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({ "ok": false, "error": e.to_string() })),
-            );
-        }
+    if let Err(e) = atomic_write_file(&st.rules_dir.join("entities.toml"), &body.entities) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "ok": false, "error": e.to_string() })),
+        );
     }
     (StatusCode::OK, Json(serde_json::json!({ "ok": true })))
 }
@@ -652,6 +784,7 @@ const PANEL_HTML: &str = r##"<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="pctx-token" content="__PCTX_TOKEN__">
 <title>pctx — Painel de Inspeção</title>
 <style>
 :root{
@@ -1077,6 +1210,7 @@ let opFilter = 'all';
 let selectedIdx = null;
 let liveOn = true;
 let timer = null;
+const PCTX_TOKEN = document.querySelector('meta[name="pctx-token"]')?.content || '';
 
 function fmtBytes(b) {
   if (b >= 1048576) return [(b / 1048576).toFixed(2), 'MB'];
@@ -1125,7 +1259,7 @@ async function switchWorkspace(path) {
   if (!path) return;
   const res = await fetch('/api/workspaces/select', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', 'X-Pctx-Token': PCTX_TOKEN },
     body: JSON.stringify({ path })
   });
   const d = await res.json();
@@ -1140,7 +1274,7 @@ async function applyCustomWs() {
   const msg = document.getElementById('wsModalMsg');
   const res = await fetch('/api/workspaces/select', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', 'X-Pctx-Token': PCTX_TOKEN },
     body: JSON.stringify({ path })
   });
   const d = await res.json();
@@ -1432,7 +1566,7 @@ async function saveRules() {
   const msg = document.getElementById('rulesMsg');
   const res = await fetch('/api/rules', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', 'X-Pctx-Token': PCTX_TOKEN },
     body: JSON.stringify({
       profiles: document.getElementById('rProfiles').value,
       filler: document.getElementById('rFiller').value,
@@ -1456,7 +1590,7 @@ async function runCore() {
   out.textContent = 'Executando prepare no workspace...';
   const res = await fetch('/api/run', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', 'X-Pctx-Token': PCTX_TOKEN },
     body: JSON.stringify({
       prompt: document.getElementById('testPrompt').value,
       artifact: document.getElementById('testArtifact').value || null
@@ -1578,7 +1712,7 @@ async function compileHandoff() {
   out.textContent = 'Compilando snapshot...';
   const res = await fetch('/api/handoff', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', 'X-Pctx-Token': PCTX_TOKEN },
     body: JSON.stringify({ next_step: document.getElementById('handoffNext').value, max_tokens: 1500 })
   });
   const d = await res.json();
@@ -1624,7 +1758,7 @@ async function postMemoryNote() {
   if (!key || !value) return;
   const res = await fetch('/api/memory', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', 'X-Pctx-Token': PCTX_TOKEN },
     body: JSON.stringify({ key, namespace: ns, value })
   });
   const d = await res.json();
@@ -1643,3 +1777,149 @@ startTimer();
 </body>
 </html>
 "##;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    async fn raw_http(addr: std::net::SocketAddr, req: &str) -> String {
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        stream.write_all(req.as_bytes()).await.unwrap();
+        stream.shutdown().await.unwrap();
+        let mut resp = String::new();
+        stream.read_to_string(&mut resp).await.unwrap();
+        resp
+    }
+
+    fn status_code(resp: &str) -> u16 {
+        resp.lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0)
+    }
+
+    #[test]
+    fn norm_ws_key_normalizes_separators_and_platform_case() {
+        let p = Path::new("/home/User/Repo\\Sub/");
+        let key = norm_ws_key(p);
+        #[cfg(windows)]
+        assert_eq!(key, "/home/user/repo/sub");
+        #[cfg(not(windows))]
+        assert_eq!(key, "/home/User/Repo/Sub");
+    }
+
+    #[test]
+    fn is_allowed_origin_accepts_loopback_and_tauri_only() {
+        assert!(is_allowed_origin("http://127.0.0.1:7878"));
+        assert!(is_allowed_origin("http://localhost:3000"));
+        assert!(is_allowed_origin("http://127.0.0.1"));
+        assert!(is_allowed_origin("http://localhost"));
+        assert!(is_allowed_origin("tauri://localhost"));
+        assert!(!is_allowed_origin("https://evil.example"));
+        assert!(!is_allowed_origin("http://127.0.0.1.evil.example:80"));
+        assert!(!is_allowed_origin("http://localhost:notaport"));
+    }
+
+    #[tokio::test]
+    async fn csrf_guard_and_atomic_rules_write() {
+        let dir = std::env::temp_dir().join(format!(
+            "pctx_web_csrf_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("entities.toml"), "secret = \"old\"\n").unwrap();
+
+        let token = "test-session-token-123456";
+        let state = Arc::new(AppState {
+            workspace: Arc::new(RwLock::new(dir.clone())),
+            rules_dir: dir.clone(),
+            session_token: token.to_string(),
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = build_router(state);
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        // GET / injects session token into HTML.
+        let index_resp = raw_http(
+            addr,
+            "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(status_code(&index_resp), 200);
+        assert!(index_resp.contains(token));
+        assert!(!index_resp.contains("__PCTX_TOKEN__"));
+
+        let body = serde_json::json!({
+            "profiles": "active = \"economy\"\n",
+            "filler": "words = []\n",
+            "entities": ""
+        })
+        .to_string();
+
+        // Missing token -> 403.
+        let r_missing = raw_http(
+            addr,
+            &format!(
+                "POST /api/rules HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            ),
+        )
+        .await;
+        assert_eq!(status_code(&r_missing), 403);
+
+        // Wrong token -> 403.
+        let r_wrong = raw_http(
+            addr,
+            &format!(
+                "POST /api/rules HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nX-Pctx-Token: nope\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            ),
+        )
+        .await;
+        assert_eq!(status_code(&r_wrong), 403);
+
+        // Valid token + bad Origin -> 403.
+        let r_bad_origin = raw_http(
+            addr,
+            &format!(
+                "POST /api/rules HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://evil.example\r\nContent-Type: application/json\r\nX-Pctx-Token: {token}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            ),
+        )
+        .await;
+        assert_eq!(status_code(&r_bad_origin), 403);
+
+        // Valid token + valid Origin -> 200 and clears entities.toml atomically.
+        let r_ok = raw_http(
+            addr,
+            &format!(
+                "POST /api/rules HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: http://127.0.0.1:7878\r\nContent-Type: application/json\r\nX-Pctx-Token: {token}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            ),
+        )
+        .await;
+        assert_eq!(status_code(&r_ok), 200);
+        assert_eq!(
+            fs::read_to_string(dir.join("profiles.toml")).unwrap(),
+            "active = \"economy\"\n"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("entities.toml")).unwrap(),
+            ""
+        );
+
+        server.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
