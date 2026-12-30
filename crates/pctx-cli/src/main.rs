@@ -64,6 +64,8 @@ enum Command {
     Setup {
         #[arg(long)]
         auto_rule: bool,
+        #[arg(long, default_value = "auto")]
+        host: String,
     },
     SessionTick {
         #[arg(long)]
@@ -227,8 +229,8 @@ fn main() {
             rt.block_on(serve_panel(cli.workspace, rules_dir, port))
                 .expect("panel failed");
         }
-        Command::Setup { auto_rule } => {
-            run_setup(&rules_dir, auto_rule);
+        Command::Setup { auto_rule, host } => {
+            run_setup(&rules_dir, auto_rule, &host);
         }
         Command::SessionTick {
             t_used,
@@ -405,6 +407,7 @@ fn main() {
     }
 }
 
+#[cfg(test)]
 fn merge_mcp_config(existing_raw: &str, bin_path: &Path, _rules_path: &Path) -> String {
     let mut root: Value = if existing_raw.trim().is_empty() {
         json!({})
@@ -513,24 +516,28 @@ fn merge_hooks_config(existing_raw: &str, bin_path: &Path) -> String {
     serde_json::to_string_pretty(&root).unwrap_or_else(|_| "{}".to_string()) + "\n"
 }
 
-fn run_setup(rules_dir: &Path, auto_rule: bool) {
+fn run_setup(rules_dir: &Path, auto_rule: bool, host: &str) {
     let home = pctx_core::paths::home_dir();
-    let agy_cfg = home.join(".gemini").join("config");
+    let adapter = match pctx_core::adapters::resolve_adapter(host, &home) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("pctx setup error: {e}");
+            std::process::exit(1);
+        }
+    };
     let bin_dir = pctx_core::paths::bin_dir();
     let rules_dst = pctx_core::paths::default_rules_dir();
-    fs::create_dir_all(&bin_dir).expect("create ~/.gemini/bin");
-    fs::create_dir_all(&rules_dst).expect("create ~/.pctx/rules");
+    fs::create_dir_all(&bin_dir).expect("create bin dir");
+    fs::create_dir_all(&rules_dst).expect("create rules dir");
 
     let exe_name = if cfg!(windows) { "pctx.exe" } else { "pctx" };
     let bin_dst = bin_dir.join(exe_name);
     if let Ok(cur_exe) = std::env::current_exe() {
-        if cur_exe != bin_dst {
-            if fs::copy(&cur_exe, &bin_dst).is_err() && cfg!(windows) {
-                let bak = bin_dir.join(format!("{exe_name}.old"));
-                let _ = fs::remove_file(&bak);
-                if fs::rename(&bin_dst, &bak).is_ok() {
-                    let _ = fs::copy(&cur_exe, &bin_dst);
-                }
+        if cur_exe != bin_dst && fs::copy(&cur_exe, &bin_dst).is_err() && cfg!(windows) {
+            let bak = bin_dir.join(format!("{exe_name}.old"));
+            let _ = fs::remove_file(&bak);
+            if fs::rename(&bin_dst, &bak).is_ok() {
+                let _ = fs::copy(&cur_exe, &bin_dst);
             }
         }
     }
@@ -558,23 +565,38 @@ fn run_setup(rules_dir: &Path, auto_rule: bool) {
         }
     }
 
-    let skill_dir = agy_cfg.join("skills").join("pctx");
+    let skill_dir = adapter.skill_dir(&home);
     fs::create_dir_all(&skill_dir).expect("create skill dir");
     fs::write(skill_dir.join("SKILL.md"), EMBEDDED_SKILL).expect("write SKILL.md");
 
-    let mcp_path = agy_cfg.join("mcp_config.json");
+    let mcp_path = adapter.mcp_config_path(&home);
+    if let Some(parent) = mcp_path.parent() {
+        fs::create_dir_all(parent).expect("create mcp config parent dir");
+    }
     let existing_mcp = fs::read_to_string(&mcp_path).unwrap_or_default();
-    let merged_mcp = merge_mcp_config(&existing_mcp, &bin_dst, &rules_dst);
-    fs::write(&mcp_path, merged_mcp).expect("write mcp_config.json");
+    let merged_mcp = adapter.render_mcp_entry(&existing_mcp, &bin_dst, &rules_dst);
+    fs::write(&mcp_path, merged_mcp).expect("write mcp config");
 
-    let hooks_path = agy_cfg.join("hooks.json");
-    let existing_hooks = fs::read_to_string(&hooks_path).unwrap_or_default();
-    let merged_hooks = merge_hooks_config(&existing_hooks, &bin_dst);
-    fs::write(&hooks_path, merged_hooks).expect("write hooks.json");
+    let hooks_path = adapter.hooks_config_path(&home);
+    if let Some(ref hp) = hooks_path {
+        if let Some(parent) = hp.parent() {
+            fs::create_dir_all(parent).expect("create hooks config parent dir");
+        }
+        let existing_hooks = fs::read_to_string(hp).unwrap_or_default();
+        let merged_hooks = merge_hooks_config(&existing_hooks, &bin_dst);
+        fs::write(hp, merged_hooks).expect("write hooks config");
+    }
 
-    if auto_rule {
-        let gemini_md = agy_cfg.join("GEMINI.md");
-        let existing = fs::read_to_string(&gemini_md).unwrap_or_default();
+    let rule_doc = if auto_rule {
+        adapter.rules_doc_path(&home)
+    } else {
+        None
+    };
+    if let Some(ref doc_path) = rule_doc {
+        if let Some(parent) = doc_path.parent() {
+            fs::create_dir_all(parent).expect("create rules doc parent dir");
+        }
+        let existing = fs::read_to_string(doc_path).unwrap_or_default();
         let block = "<!-- pctx:auto-start -->\nUse `pctx` (`pctx_recall` / `pctx_board` / `pctx_handoff`), pass `Model=\"Gemini Helium (Low)\"` to browser/light workers, and respect `read-guard`/`browser-guard`/`cmd-guard` hints.\n<!-- pctx:auto-end -->\n";
         if !existing.contains("<!-- pctx:auto-start -->") {
             let updated = if existing.is_empty() {
@@ -582,18 +604,21 @@ fn run_setup(rules_dir: &Path, auto_rule: bool) {
             } else {
                 format!("{existing}\n{block}")
             };
-            fs::write(&gemini_md, updated).expect("write GEMINI.md");
+            fs::write(doc_path, updated).expect("write rules doc");
         }
     }
 
     println!("pctx v3 setup complete:");
+    println!("  host   : {}", adapter.id());
     println!("  binary : {}", bin_dst.display());
     println!("  rules  : {}", rules_dst.display());
     println!("  skill  : {}", skill_dir.join("SKILL.md").display());
     println!("  mcp    : {}", mcp_path.display());
-    println!("  hooks  : {}", hooks_path.display());
-    if auto_rule {
-        println!("  rule   : {}", agy_cfg.join("GEMINI.md").display());
+    if let Some(hp) = hooks_path {
+        println!("  hooks  : {}", hp.display());
+    }
+    if let Some(doc_path) = rule_doc {
+        println!("  rule   : {}", doc_path.display());
     }
 }
 

@@ -1,3 +1,4 @@
+pub mod adapters;
 pub mod brain;
 pub mod compiler;
 pub mod context;
