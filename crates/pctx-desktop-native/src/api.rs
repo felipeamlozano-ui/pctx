@@ -14,6 +14,7 @@ const TOKEN_HEADER: &str = "X-Pctx-Token";
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 #[derive(Debug, Clone, Default)]
+#[allow(dead_code)]
 pub struct AppSnapshot {
     pub online: bool,
     pub workspace: String,
@@ -42,6 +43,7 @@ pub struct AppSnapshot {
 }
 
 #[derive(Debug, Clone, Default)]
+#[allow(dead_code)]
 pub struct WorkspaceEntry {
     pub name: String,
     pub path: String,
@@ -49,6 +51,7 @@ pub struct WorkspaceEntry {
 }
 
 #[derive(Debug, Clone, Default)]
+#[allow(dead_code)]
 pub struct ProbeSnapshot {
     pub profile: String,
     pub total_ram_mb: u64,
@@ -63,6 +66,7 @@ pub struct ProbeSnapshot {
 }
 
 #[derive(Debug, Clone, Default)]
+#[allow(dead_code)]
 pub struct ModelEntry {
     pub id: String,
     pub state: String,
@@ -71,6 +75,7 @@ pub struct ModelEntry {
 }
 
 #[derive(Debug, Clone, Default)]
+#[allow(dead_code)]
 pub struct RuntimeSnapshot {
     pub state: String,
     pub backend: String,

@@ -17,6 +17,7 @@ ureq = { version = "2", features = ["json"] }
 [workspace]
 
 [profile.release]
-opt-level = 3
+opt-level = "s"
 lto = "thin"
 codegen-units = 1
+strip = true
