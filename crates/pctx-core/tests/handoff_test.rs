@@ -1,6 +1,6 @@
-use pctx::core::ast::AstSkeletonizer;
-use pctx::core::handoff::{HandoffCompiler, HandoffInput};
-use pctx::core::ports::{ApproxTokenizer, FileDiff};
+use pctx_core::core::ast::AstSkeletonizer;
+use pctx_core::core::handoff::{HandoffCompiler, HandoffInput};
+use pctx_core::core::ports::{ApproxTokenizer, FileDiff};
 
 #[test]
 fn handoff_compiler_builds_deterministic_snapshot_within_budget() {

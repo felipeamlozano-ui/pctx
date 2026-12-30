@@ -5,24 +5,24 @@ use clap::{Parser, Subcommand};
 use serde_json::{json, Value};
 
 use std::io::Read;
-use pctx::brain::hook::{
+use pctx_core::brain::hook::{
     evaluate_browser_guard, evaluate_cmd_guard, evaluate_read_guard, read_stdin_json_if_piped,
     resolve_workspace, run_checkpoint, run_index, run_post_edit, run_session_start_hook_with_vault,
 };
-use pctx::core::packer::log_fold::LogEntropyFolder;
-use pctx::brain::store::{format_recall_compact, BrainStore, RecallKind};
-use pctx::context::{
+use pctx_core::core::packer::log_fold::LogEntropyFolder;
+use pctx_core::brain::store::{format_recall_compact, BrainStore, RecallKind};
+use pctx_core::context::{
     compile_workspace_handoff, expand_file, load_profile, prepare, record_session_turn,
 };
-use pctx::core::math::TurnTelemetry;
-use pctx::mcp::{run_stdio_server_with_profile, McpProfile};
-use pctx::types::Ctx;
-use pctx::vault::ops::{append_checkpoint_atomic, brief_for_role_with_graphify, recall_vault};
-use pctx::vault::{resolve_project, resolve_project_graphify, resolve_vault_dir};
-use pctx::vault::sync::sync_vault;
-use pctx::web::serve_panel;
+use pctx_core::core::math::TurnTelemetry;
+use pctx_core::mcp::{run_stdio_server_with_profile, McpProfile};
+use pctx_core::types::Ctx;
+use pctx_core::vault::ops::{append_checkpoint_atomic, brief_for_role_with_graphify, recall_vault};
+use pctx_core::vault::{resolve_project, resolve_project_graphify, resolve_vault_dir};
+use pctx_core::vault::sync::sync_vault;
+use pctx_core::web::serve_panel;
 
-const EMBEDDED_SKILL: &str = include_str!("../skills/pctx/SKILL.md");
+const EMBEDDED_SKILL: &str = include_str!("../../../skills/pctx/SKILL.md");
 
 #[derive(Parser)]
 #[command(name = "pctx", about = "Context & token optimization core")]
@@ -397,7 +397,7 @@ fn main() {
             }
         }
         Command::Quota { last, json } => {
-            if let Err(e) = pctx::brain::quota::run_quota_audit(last, json) {
+            if let Err(e) = pctx_core::brain::quota::run_quota_audit(last, json) {
                 eprintln!("pctx quota error: {e}");
                 std::process::exit(1);
             }
@@ -626,7 +626,7 @@ fn run_hook_command(sub: HookCommand) {
             let ws = resolve_workspace(workspace.as_deref(), stdin_json.as_ref());
             let _ = run_post_edit(&ws, file.as_deref(), stdin_json.as_ref());
             if let Some(ref val) = stdin_json {
-                let err = pctx::brain::hook::extract_hook_error_message(val);
+                let err = pctx_core::brain::hook::extract_hook_error_message(val);
                 let fp = file
                     .as_ref()
                     .map(|p| p.to_string_lossy().to_string())
@@ -638,7 +638,7 @@ fn run_hook_command(sub: HookCommand) {
                             .map(|s| s.to_string())
                     });
                 if let Some(hint) =
-                    pctx::brain::hook::record_edit_file_outcome(val, fp.as_deref(), err.as_deref())
+                    pctx_core::brain::hook::record_edit_file_outcome(val, fp.as_deref(), err.as_deref())
                 {
                     println!("{}", serde_json::to_string(&hint).unwrap_or_else(|_| "{}".into()));
                     return;
@@ -678,14 +678,14 @@ fn run_hook_command(sub: HookCommand) {
         }
         HookCommand::PostBrowser => {
             if let Some(val) = read_stdin_json_if_piped() {
-                let err = pctx::brain::hook::extract_hook_error_message(&val);
-                pctx::brain::hook::record_browser_tool_outcome(&val, err.as_deref());
+                let err = pctx_core::brain::hook::extract_hook_error_message(&val);
+                pctx_core::brain::hook::record_browser_tool_outcome(&val, err.as_deref());
             }
             println!("{{}}");
         }
         HookCommand::CwdGuard => {
             if let Some(val) = read_stdin_json_if_piped() {
-                if let Some(deny) = pctx::brain::hook::evaluate_agy_fast_cwd_guard(&val) {
+                if let Some(deny) = pctx_core::brain::hook::evaluate_agy_fast_cwd_guard(&val) {
                     println!("{}", serde_json::to_string(&deny).unwrap_or_else(|_| "{\"decision\":\"allow\"}".into()));
                     return;
                 }

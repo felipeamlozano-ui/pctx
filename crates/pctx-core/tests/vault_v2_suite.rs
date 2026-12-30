@@ -1,14 +1,14 @@
 use std::fs;
 use std::path::PathBuf;
 
-use pctx::brain::schema::init_schema;
-use pctx::brain::store::BrainStore;
-use pctx::vault::ops::{
+use pctx_core::brain::schema::init_schema;
+use pctx_core::brain::store::BrainStore;
+use pctx_core::vault::ops::{
     append_checkpoint_atomic, board_for_role, brief_for_role, brief_for_role_with_graphify,
     recall_vault, skill_get, skill_match, skill_match_for_project, update_task_atomic,
 };
-use pctx::vault::{resolve_project, resolve_project_graphify};
-use pctx::vault::sync::sync_vault;
+use pctx_core::vault::{resolve_project, resolve_project_graphify};
+use pctx_core::vault::sync::sync_vault;
 use rusqlite::Connection;
 
 fn temp_dir(name: &str) -> PathBuf {

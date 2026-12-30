@@ -1,7 +1,7 @@
 use rustc_hash::FxHashMap;
 
-use pctx::core::math::scorer::jensen_shannon_divergence;
-use pctx::core::math::{
+use pctx_core::core::math::scorer::jensen_shannon_divergence;
+use pctx_core::core::math::{
     ContextBlock, ContextScorer, OptimalHorizonSolver, ResetReason, ResetRecommendation,
     ScorerConfig, TurnTelemetry,
 };

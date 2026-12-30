@@ -1,10 +1,10 @@
 use criterion::{black_box, criterion_group, criterion_main, Criterion};
 
-use pctx::core::ast::{AstCache, AstSkeletonizer};
-use pctx::core::math::{
+use pctx_core::core::ast::{AstCache, AstSkeletonizer};
+use pctx_core::core::math::{
     ContextBlock, ContextScorer, OptimalHorizonSolver, ScorerConfig, TurnTelemetry,
 };
-use pctx::core::ports::AstParser;
+use pctx_core::core::ports::AstParser;
 
 fn build_synthetic_session(turns: usize) -> Vec<TurnTelemetry> {
     (1..=turns)

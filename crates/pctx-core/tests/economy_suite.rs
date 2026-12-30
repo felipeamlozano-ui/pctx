@@ -2,9 +2,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use pctx::context::{expand_file, load_profile, log_restore_metric, prepare};
-use pctx::stages::restore::RestoreStage;
-use pctx::types::{Ctx, Intent, RunMetric, StageId, TaskKind};
+use pctx_core::context::{expand_file, load_profile, log_restore_metric, prepare};
+use pctx_core::stages::restore::RestoreStage;
+use pctx_core::types::{Ctx, Intent, RunMetric, StageId, TaskKind};
 
 struct TempWs {
     dir: PathBuf,
@@ -30,7 +30,7 @@ impl TempWs {
     }
 
     fn ctx(&self) -> Ctx {
-        let rules_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("rules");
+        let rules_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../rules");
         Ctx {
             workspace: self.dir.clone(),
             profile: load_profile(&rules_dir),
@@ -227,7 +227,7 @@ fn t11_mcp_prepare_payload_is_compact_and_inline() {
     ctx.profile.budget_bytes = 2560;
 
     let pkg = prepare("Analise os módulos com sk-SecretToken1234567890", &ctx).expect("prepare");
-    let json_str = pctx::mcp::format_prepare_compact(&pkg);
+    let json_str = pctx_core::mcp::format_prepare_compact(&pkg);
     assert!(
         json_str.len() <= 3500,
         "MCP prepare payload too large: {} bytes",

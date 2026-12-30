@@ -20,7 +20,7 @@ mod tests {
     use crate::types::{Ctx, Intent, StageId, TaskKind};
 
     fn test_ctx() -> Ctx {
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
         let rules_dir = root.join("rules");
         Ctx {
             workspace: root,

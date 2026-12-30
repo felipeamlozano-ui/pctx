@@ -5,9 +5,9 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use pctx::context::{build_economy_compiler, expand_file, load_profile, prepare};
-use pctx::stages::restore::RestoreStage;
-use pctx::types::{Ctx, Intent, RunMetric, StageId, TaskKind};
+use pctx_core::context::{build_economy_compiler, expand_file, load_profile, prepare};
+use pctx_core::stages::restore::RestoreStage;
+use pctx_core::types::{Ctx, Intent, RunMetric, StageId, TaskKind};
 
 struct HeavyWs {
     dir: PathBuf,
@@ -41,7 +41,7 @@ impl HeavyWs {
     }
 
     fn ctx(&self) -> Ctx {
-        let rules_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("rules");
+        let rules_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../rules");
         Ctx {
             workspace: self.dir.clone(),
             profile: load_profile(&rules_dir),

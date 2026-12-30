@@ -4,14 +4,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::json;
 
-use pctx::brain::hook::{
+use pctx_core::brain::hook::{
     compact_git_snapshot, evaluate_browser_guard, evaluate_cmd_guard, evaluate_read_guard,
     is_valid_project_root, run_checkpoint, run_post_edit, run_session_start,
     run_session_start_hook,
 };
-use pctx::brain::store::{format_recall_compact, BrainStore, RecallKind, RememberInput};
-use pctx::core::ports::{TiktokenTokenizer, Tokenizer};
-use pctx::mcp::{dispatch_tool, tool_schemas, McpProfile};
+use pctx_core::brain::store::{format_recall_compact, BrainStore, RecallKind, RememberInput};
+use pctx_core::core::ports::{TiktokenTokenizer, Tokenizer};
+use pctx_core::mcp::{dispatch_tool, tool_schemas, McpProfile};
 
 struct TempWorkspace {
     path: PathBuf,
@@ -367,9 +367,9 @@ fn browser_guard_blocks_large_scripts_and_heavy_models() {
             "args": { "function": "() => 1" }
         }
     });
-    pctx::brain::hook::record_browser_tool_outcome(&cb_payload, Some("Could not connect to Chrome"));
+    pctx_core::brain::hook::record_browser_tool_outcome(&cb_payload, Some("Could not connect to Chrome"));
     assert!(evaluate_browser_guard(&cb_payload, 4096).is_none());
-    pctx::brain::hook::record_browser_tool_outcome(&cb_payload, Some("context deadline exceeded"));
+    pctx_core::brain::hook::record_browser_tool_outcome(&cb_payload, Some("context deadline exceeded"));
     let deny_cb = evaluate_browser_guard(&cb_payload, 4096).unwrap();
     assert_eq!(deny_cb["decision"], "deny");
 
@@ -378,7 +378,7 @@ fn browser_guard_blocks_large_scripts_and_heavy_models() {
     let _ = std::fs::remove_file(std::env::temp_dir().join(format!("pctx_hook_state_{cb_session}.json")));
 
     // agy-fast cwd guard
-    let deny_cwd = pctx::brain::hook::evaluate_agy_fast_cwd_guard(&json!({
+    let deny_cwd = pctx_core::brain::hook::evaluate_agy_fast_cwd_guard(&json!({
         "toolCall": {
             "name": "mcp_agy-fast_fast_batch_search",
             "args": { "queries": [] }
@@ -386,7 +386,7 @@ fn browser_guard_blocks_large_scripts_and_heavy_models() {
     }))
     .unwrap();
     assert_eq!(deny_cwd["decision"], "deny");
-    assert!(pctx::brain::hook::evaluate_agy_fast_cwd_guard(&json!({
+    assert!(pctx_core::brain::hook::evaluate_agy_fast_cwd_guard(&json!({
         "toolCall": {
             "name": "mcp_agy-fast_fast_batch_search",
             "args": { "cwd": "C:/repo", "queries": [] }
@@ -681,7 +681,7 @@ fn mcp_recall_and_remember_require_valid_workspace() {
     ws.write(".git/HEAD", "ref: refs/heads/main\n");
     ws.write("src/lib.rs", "pub fn verify_workspace_param() -> bool { true }\n");
 
-    let rules_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("rules");
+    let rules_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../rules");
     let bogus_default = std::env::temp_dir();
 
     // Missing workspace -> explicit error
@@ -780,13 +780,13 @@ fn edit_file_retry_guard_and_case_insensitive_override() {
         "conversationId": sid,
         "toolCall": { "name": "edit_file", "args": { "Path": "src/main.rs" } }
     });
-    assert!(pctx::brain::hook::record_edit_file_outcome(
+    assert!(pctx_core::brain::hook::record_edit_file_outcome(
         &payload,
         Some("src/main.rs"),
         Some("target content not found in file"),
     )
     .is_none());
-    let hint = pctx::brain::hook::record_edit_file_outcome(
+    let hint = pctx_core::brain::hook::record_edit_file_outcome(
         &payload,
         Some("src/main.rs"),
         Some("target content not found in file"),
@@ -797,6 +797,6 @@ fn edit_file_retry_guard_and_case_insensitive_override() {
         .unwrap()
         .contains("apply_edits"));
     // Reset on success
-    assert!(pctx::brain::hook::record_edit_file_outcome(&payload, Some("src/main.rs"), None).is_none());
+    assert!(pctx_core::brain::hook::record_edit_file_outcome(&payload, Some("src/main.rs"), None).is_none());
     let _ = std::fs::remove_file(std::env::temp_dir().join(format!("pctx_hook_state_{sid}.json")));
 }

@@ -1016,12 +1016,22 @@ dependencies = [
 ]
 
 [[package]]
-name = "pctx"
+name = "pctx-cli"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "pctx-core",
+ "serde_json",
+ "tokio",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "pctx-core"
 version = "0.1.0"
 dependencies = [
  "axum",
  "blake3",
- "clap",
  "criterion",
  "dashmap",
  "goblin",
@@ -1043,7 +1053,6 @@ dependencies = [
  "tokio",
  "toml",
  "tracing",
- "tracing-subscriber",
  "tree-sitter",
  "tree-sitter-c",
  "tree-sitter-cpp",

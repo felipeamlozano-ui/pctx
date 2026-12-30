@@ -3,9 +3,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::thread;
 
-use pctx::core::graph::{query_workspace_graph, CodeGraphEngine};
-use pctx::core::memory::{mem_put, mem_search, mem_sync};
-use pctx::core::ports::CodeGraphStore;
+use pctx_core::core::graph::{query_workspace_graph, CodeGraphEngine};
+use pctx_core::core::memory::{mem_put, mem_search, mem_sync};
+use pctx_core::core::ports::CodeGraphStore;
 
 struct TempWs {
     dir: PathBuf,
@@ -172,13 +172,13 @@ fn cg_04_sqlite_v4_persists_and_queries_callers_impact() {
     assert!(db_path.exists(), "expected persistent brain.db to be created");
 
     let conn = rusqlite::Connection::open(&db_path).expect("open brain.db");
-    let loaded = pctx::core::graph::store::load_all_file_graphs(&conn).expect("load graphs");
+    let loaded = pctx_core::core::graph::store::load_all_file_graphs(&conn).expect("load graphs");
     assert_eq!(loaded.len(), 3);
 
-    let callers = pctx::core::graph::store::query_callers(&conn, "core_helper", 10).expect("callers");
+    let callers = pctx_core::core::graph::store::query_callers(&conn, "core_helper", 10).expect("callers");
     assert!(!callers.is_empty(), "expected persisted caller edge for core_helper");
 
-    let impact = pctx::core::graph::store::query_impact(
+    let impact = pctx_core::core::graph::store::query_impact(
         &conn,
         &["src/lib_a.rs".to_string()],
         2,

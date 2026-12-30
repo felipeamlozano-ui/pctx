@@ -1,10 +1,10 @@
 use proptest::prelude::*;
 
-use pctx::core::ast::{AstCache, AstSkeletonizer};
-use pctx::core::packer::{
+use pctx_core::core::ast::{AstCache, AstSkeletonizer};
+use pctx_core::core::packer::{
     ContextCandidate, ContextPacker, KvPrefixPacker, LogEntropyFolder, PackerConfig, Tier,
 };
-use pctx::core::ports::{ApproxTokenizer, AstParser, CacheStore, Tokenizer};
+use pctx_core::core::ports::{ApproxTokenizer, AstParser, CacheStore, Tokenizer};
 
 #[test]
 fn skeletonizer_reduces_rust_and_caches_by_blake3() {

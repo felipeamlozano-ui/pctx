@@ -818,7 +818,7 @@ mod tests {
             .unwrap()
             .as_nanos();
         let ws = std::env::temp_dir().join(format!("pctx_mcp_test_{nanos}"));
-        let rules = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("rules");
+        let rules = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../rules");
         fs::create_dir_all(&ws).unwrap();
 
         let args = json!({
