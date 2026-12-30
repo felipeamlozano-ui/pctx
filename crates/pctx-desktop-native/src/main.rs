@@ -782,11 +782,21 @@ impl Drop for PctxApp {
     }
 }
 
+fn load_window_icon() -> egui::IconData {
+    let rgba = include_bytes!("../assets/icon_64.rgba").to_vec();
+    egui::IconData {
+        rgba,
+        width: 64,
+        height: 64,
+    }
+}
+
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size(Vec2::new(960.0, 620.0))
             .with_min_inner_size(Vec2::new(820.0, 520.0))
+            .with_icon(load_window_icon())
             .with_title("pctx v4 Control Center"),
         ..Default::default()
     };
