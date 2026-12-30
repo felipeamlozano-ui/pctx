@@ -69,9 +69,9 @@ pub fn resolve_project(vault_dir: &Path, workspace: &Path, explicit: Option<&str
         return "_default".to_string();
     };
 
-    let ws_str = workspace.to_string_lossy().to_ascii_lowercase();
+    let ws_str = normalize_match_path(&workspace.to_string_lossy());
     for m in cfg.mappings {
-        if simple_glob_ci(&m.pattern.to_ascii_lowercase(), &ws_str) {
+        if simple_glob_ci(&normalize_match_path(&m.pattern), &ws_str) {
             return m.project.to_ascii_lowercase();
         }
     }
@@ -83,6 +83,18 @@ pub fn resolve_project_graphify(vault_dir: &Path, project: &str) -> Option<Graph
     let raw = fs::read_to_string(&cfg_path).ok()?;
     let cfg = serde_json::from_str::<ProjectsConfig>(&raw).ok()?;
     cfg.graphify.get(&project.trim().to_ascii_lowercase()).cloned()
+}
+
+fn normalize_match_path(s: &str) -> String {
+    let norm = s.replace('\\', "/");
+    #[cfg(windows)]
+    {
+        norm.to_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        norm
+    }
 }
 
 fn simple_glob_ci(pattern: &str, text: &str) -> bool {
@@ -99,4 +111,42 @@ fn simple_glob_ci(pattern: &str, text: &str) -> bool {
         }
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn resolve_project_preserves_case_on_unix_and_normalizes_separators() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let vault = std::env::temp_dir().join(format!("pctx_vault_case_test_{nanos}"));
+        let cfg_dir = vault.join(".pctx");
+        fs::create_dir_all(&cfg_dir).unwrap();
+        fs::write(
+            cfg_dir.join("projects.json"),
+            r#"{
+                "default": "fallback",
+                "mappings": [
+                    { "pattern": "/home/User/MyRepo*", "project": "myrepo" }
+                ]
+            }"#,
+        )
+        .unwrap();
+
+        let exact = Path::new("/home/User/MyRepo/sub");
+        assert_eq!(resolve_project(&vault, exact, None), "myrepo");
+
+        let diff_case = Path::new("/home/user/myrepo/sub");
+        #[cfg(windows)]
+        assert_eq!(resolve_project(&vault, diff_case, None), "myrepo");
+        #[cfg(not(windows))]
+        assert_eq!(resolve_project(&vault, diff_case, None), "fallback");
+
+        let _ = fs::remove_dir_all(&vault);
+    }
 }
