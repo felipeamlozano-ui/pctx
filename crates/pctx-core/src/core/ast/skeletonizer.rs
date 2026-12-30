@@ -19,7 +19,8 @@ impl AstSkeletonizer {
         match ext.to_ascii_lowercase().as_str() {
             "rs" => "rust",
             "py" => "python",
-            "ts" | "tsx" => "typescript",
+            "ts" => "typescript",
+            "tsx" => "tsx",
             "js" | "jsx" => "javascript",
             "c" | "h" => "c",
             "cpp" | "cc" | "cxx" | "hpp" => "cpp",
@@ -282,4 +283,56 @@ fn fallback_skeleton(content: &str) -> String {
         "{head}\n/* ... {} lines omitted ... */\n{tail}",
         lines.len() - 15
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn language_for_ext_distinguishes_ts_and_tsx() {
+        assert_eq!(AstSkeletonizer::language_for_ext("ts"), "typescript");
+        assert_eq!(AstSkeletonizer::language_for_ext("tsx"), "tsx");
+        assert_eq!(AstSkeletonizer::language_for_ext("jsx"), "javascript");
+        assert_eq!(AstSkeletonizer::language_for_ext("cxx"), "cpp");
+    }
+
+    #[test]
+    fn skeletonizes_tsx_component_using_tsx_grammar() {
+        let src = r#"
+interface Props {
+    label: string;
+}
+
+export function Button({ label }: Props): JSX.Element {
+    const handleClick = () => {
+        console.log(label);
+    };
+    return <button onClick={handleClick}><span>{label}</span></button>;
+}
+"#;
+        let lang = AstSkeletonizer::language_for_ext("tsx");
+        let out = AstSkeletonizer::new().skeletonize(lang, src).unwrap();
+        assert_eq!(out.language, "tsx");
+        assert!(out.symbols.iter().any(|s| s.name == "Props"));
+        assert!(out.symbols.iter().any(|s| s.name == "Button"));
+        assert!(out.skeleton.contains("/* ..."));
+        assert!(!out.skeleton.contains("<span>{label}</span>"));
+    }
+
+    #[test]
+    fn skeletonizes_jsx_component() {
+        let src = r#"
+export function Greeting({ name }) {
+    const msg = `Hello, ${name}`;
+    const style = { color: "green" };
+    return <div style={style}><p>{msg}</p></div>;
+}
+"#;
+        let lang = AstSkeletonizer::language_for_ext("jsx");
+        let out = AstSkeletonizer::new().skeletonize(lang, src).unwrap();
+        assert_eq!(out.language, "javascript");
+        assert!(out.symbols.iter().any(|s| s.name == "Greeting"));
+        assert!(out.skeleton.contains("/* ..."));
+    }
 }

@@ -46,7 +46,20 @@ pub struct FileGraphData {
 pub fn is_supported_code_file(path: &Path) -> bool {
     matches!(
         path.extension().and_then(|e| e.to_str()),
-        Some("rs" | "py" | "js" | "jsx" | "ts" | "tsx" | "dart" | "c" | "h" | "cpp" | "cc" | "hpp")
+        Some(
+            "rs" | "py"
+                | "js"
+                | "jsx"
+                | "ts"
+                | "tsx"
+                | "dart"
+                | "c"
+                | "h"
+                | "cpp"
+                | "cc"
+                | "cxx"
+                | "hpp"
+        )
     )
 }
 
@@ -62,7 +75,7 @@ fn lang_name_for_path(path: &str) -> &'static str {
         "ts" | "tsx" => "typescript",
         "dart" => "dart",
         "c" | "h" => "c",
-        "cpp" | "cc" | "hpp" => "cpp",
+        "cpp" | "cc" | "cxx" | "hpp" => "cpp",
         _ => "unknown",
     }
 }
@@ -77,7 +90,7 @@ fn language_for_path(path: &str) -> Option<Language> {
         "tsx" => Some(tree_sitter_typescript::LANGUAGE_TSX.into()),
         "dart" => Some(tree_sitter_dart::LANGUAGE.into()),
         "c" | "h" => Some(tree_sitter_c::LANGUAGE.into()),
-        "cpp" | "cc" | "hpp" => Some(tree_sitter_cpp::LANGUAGE.into()),
+        "cpp" | "cc" | "cxx" | "hpp" => Some(tree_sitter_cpp::LANGUAGE.into()),
         _ => None,
     }
 }
@@ -688,4 +701,78 @@ fn find_func_declarator_name(node: Node<'_>) -> Option<Node<'_>> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn supports_tsx_jsx_and_cxx_extensions() {
+        assert!(is_supported_code_file(Path::new("src/App.tsx")));
+        assert!(is_supported_code_file(Path::new("src/App.jsx")));
+        assert!(is_supported_code_file(Path::new("src/engine.cxx")));
+    }
+
+    #[test]
+    fn extracts_tsx_component_graph() {
+        let src = r#"
+import React from "react";
+import { formatTitle } from "./title";
+
+interface CardProps {
+    title: string;
+}
+
+export function Card({ title }: CardProps) {
+    const label = formatTitle(title);
+    return <section><h1>{label}</h1></section>;
+}
+"#;
+        let data = extract_file_graph("src/Card.tsx", [0u8; 32], src);
+        assert_eq!(data.lang, "typescript");
+        assert!(data.definitions.iter().any(|d| d.name == "CardProps"));
+        assert!(data.definitions.iter().any(|d| d.name == "Card"));
+        assert!(data.imports.iter().any(|i| i.module_path == "./title"));
+        assert!(data.calls.iter().any(|c| c.callee == "formatTitle"));
+    }
+
+    #[test]
+    fn extracts_jsx_component_graph() {
+        let src = r#"
+import { computeBadge } from "./badge";
+
+export function BadgeView({ count }) {
+    const text = computeBadge(count);
+    return <span className="badge">{text}</span>;
+}
+"#;
+        let data = extract_file_graph("src/BadgeView.jsx", [0u8; 32], src);
+        assert_eq!(data.lang, "javascript");
+        assert!(data.definitions.iter().any(|d| d.name == "BadgeView"));
+        assert!(data.imports.iter().any(|i| i.module_path == "./badge"));
+        assert!(data.calls.iter().any(|c| c.callee == "computeBadge"));
+    }
+
+    #[test]
+    fn extracts_cxx_cpp_graph() {
+        let src = r#"
+#include "engine.hpp"
+
+namespace core {
+class Engine {
+public:
+    void run() {
+        initialize_subsystem();
+    }
+};
+}
+"#;
+        let data = extract_file_graph("src/engine.cxx", [0u8; 32], src);
+        assert_eq!(data.lang, "cpp");
+        assert!(data.imports.iter().any(|i| i.module_path == "engine.hpp"));
+        assert!(data.definitions.iter().any(|d| d.name == "Engine"));
+        assert!(data.definitions.iter().any(|d| d.name == "run"));
+        assert!(data.calls.iter().any(|c| c.callee == "initialize_subsystem"));
+    }
 }
