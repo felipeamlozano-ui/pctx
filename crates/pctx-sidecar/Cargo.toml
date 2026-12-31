@@ -1,0 +1,20 @@
+[package]
+name = "pctx-sidecar"
+version = "0.1.0"
+edition = "2021"
+description = "Adaptive local intelligence sidecar for pctx (hardware probe, tiers, idle guard, hybrid RRF, intent classifier)"
+
+[features]
+default = []
+# Enable Layer 2 ONNX INT8 runtime (pure-Rust tract-onnx).
+onnx = ["dep:tract-onnx"]
+# Enable Layer 3 GGUF Q4 local SLM runtime hooks (deterministic fallback when model missing).
+slm = []
+
+[dependencies]
+safetensors = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tract-onnx = { version = "0.21", optional = true }
+tracing = "0.1"

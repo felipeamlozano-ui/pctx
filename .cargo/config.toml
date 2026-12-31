@@ -1,2 +1,2 @@
-[target.'cfg(target_os = "linux")']
-rustflags = ["-C", "link-self-contained=yes"]
+# Removed `-C link-self-contained=yes` on Linux (F0.6): on Ubuntu 24.04 it
+# causes proc-macro2/quote build scripts to SIGSEGV during linking/execution.

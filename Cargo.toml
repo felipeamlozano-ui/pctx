@@ -1,22 +1,28 @@
-[package]
-name = "pctx"
+[workspace]
+resolver = "2"
+members = ["crates/pctx-core", "crates/pctx-cli", "crates/pctx-browser", "crates/pctx-sidecar"]
+
+[workspace.package]
 version = "0.1.0"
 edition = "2021"
 
-[dependencies]
-axum = "0.8"
+[workspace.dependencies]
+axum = { version = "0.8", features = ["ws"] }
 blake3 = "1"
 clap = { version = "4", features = ["derive"] }
+criterion = { version = "0.5", features = ["html_reports"] }
 dashmap = "6"
 goblin = "0.9"
 ignore = "0.4"
+insta = { version = "1", features = ["json"] }
 petgraph = "0.8"
+proptest = "1"
+pulldown-cmark = "0.12"
 rayon = "1"
 redb = "2"
 regex = "1"
 rusqlite = { version = "0.32", features = ["bundled"] }
 rustc-hash = "2"
-pulldown-cmark = "0.12"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml = "0.9"
@@ -35,16 +41,7 @@ tree-sitter-python = "0.23"
 tree-sitter-rust = "0.23"
 tree-sitter-typescript = "0.23"
 
-[dev-dependencies]
-criterion = { version = "0.5", features = ["html_reports"] }
-insta = { version = "1", features = ["json"] }
-proptest = "1"
-
 [profile.release]
 opt-level = 3
 lto = "thin"
 codegen-units = 1
-
-[[bench]]
-name = "pctx_bench"
-harness = false

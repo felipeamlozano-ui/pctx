@@ -1,0 +1,243 @@
+<!DOCTYPE html>
+<html lang="pt-BR" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>pctx v4 Control Center</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <!-- Ambient mesh canvas (behind everything) -->
+  <div class="ambient" aria-hidden="true">
+    <i class="orb o1"></i><i class="orb o2"></i><i class="orb o3"></i><i class="orb o4"></i>
+    <div class="grain"></div>
+  </div>
+
+  <!-- Frameless integrated title bar -->
+  <header class="titlebar" data-tauri-drag-region>
+    <div class="tb-left" data-tauri-drag-region>
+      <img class="brand-badge" src="brand.png" alt="" data-tauri-drag-region />
+      <div class="brand-text" data-tauri-drag-region>
+        <span class="brand-name" data-tauri-drag-region>pctx <em>v4</em></span>
+      </div>
+      <span class="badge badge-global" title="Escopo global: sem configurar pastas por projeto">Global</span>
+      <span class="badge" id="conn-badge"><span class="dot" id="conn-dot"></span><span id="conn-label">Conectando</span></span>
+    </div>
+
+    <nav class="tb-center nav-pill glass-pill" id="nav" aria-label="Principal">
+      <span class="slider" id="nav-slider"></span>
+      <button class="nav-btn active" data-view="health" type="button">Saúde</button>
+      <button class="nav-btn" data-view="policy" type="button">Política</button>
+      <button class="nav-btn" data-view="models" type="button">Modelos</button>
+      <button class="nav-btn" data-view="swarm" type="button">Swarm</button>
+    </nav>
+
+    <div class="tb-right" data-tauri-drag-region>
+      <div class="theme-seg glass-pill" id="theme-seg" role="radiogroup" aria-label="Tema">
+        <span class="slider" id="theme-slider"></span>
+        <button type="button" data-theme-set="light" title="Claro — Liquid Light" aria-label="Tema claro">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="4.2"/><path d="M12 2.5v2.2M12 19.3v2.2M2.5 12h2.2M19.3 12h2.2M5.3 5.3l1.6 1.6M17.1 17.1l1.6 1.6M5.3 18.7l1.6-1.6M17.1 6.9l1.6-1.6"/></svg>
+        </button>
+        <button type="button" data-theme-set="dark" title="Escuro — Liquid Dark" aria-label="Tema escuro">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20.5 14.2A8.5 8.5 0 1 1 9.8 3.5a6.8 6.8 0 0 0 10.7 10.7z"/></svg>
+        </button>
+        <button type="button" data-theme-set="night" title="Noite — Midnight OLED" aria-label="Tema noite">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="currentColor"><path d="M12 3l1.7 4.6L18.5 9l-4.8 1.4L12 15l-1.7-4.6L5.5 9l4.8-1.4zM19 15l.8 2.2 2.2.8-2.2.8L19 21l-.8-2.2-2.2-.8 2.2-.8zM5.5 16l.6 1.6 1.6.6-1.6.6-.6 1.6-.6-1.6-1.6-.6 1.6-.6z"/></svg>
+        </button>
+      </div>
+      <div class="win-ctl">
+        <button type="button" id="win-min" aria-label="Minimizar"><svg viewBox="0 0 12 12" width="11" height="11"><path d="M2 6h8" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg></button>
+        <button type="button" id="win-max" aria-label="Maximizar"><svg viewBox="0 0 12 12" width="11" height="11" fill="none"><rect x="2.2" y="2.2" width="7.6" height="7.6" rx="1.8" stroke="currentColor" stroke-width="1.3"/></svg></button>
+        <button type="button" id="win-close" class="close" aria-label="Fechar para a bandeja"><svg viewBox="0 0 12 12" width="11" height="11"><path d="M3 3l6 6M9 3l-6 6" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg></button>
+      </div>
+    </div>
+  </header>
+
+  <div class="viewport">
+    <div class="container">
+
+      <div class="offline glass hidden" id="offline-banner" role="alert">
+        <div><strong>Daemon offline</strong><span> — sem conexão com 127.0.0.1:4200. Nenhum dado fictício é exibido.</span></div>
+        <button class="btn btn-tint" id="btn-start-daemon" type="button">Iniciar Daemon</button>
+      </div>
+
+      <!-- ============ SAÚDE ============ -->
+      <section class="view active" id="view-health">
+        <div class="grid row-1">
+          <article class="glass card health-card">
+            <div class="ring-wrap">
+              <svg class="ring" viewBox="0 0 160 160" aria-hidden="true">
+                <defs>
+                  <linearGradient id="ringGrad" x1="0" y1="0" x2="1" y2="1">
+                    <stop offset="0" stop-color="#34d399"/>
+                    <stop offset="1" stop-color="#22d3ee"/>
+                  </linearGradient>
+                  <filter id="ringGlow" x="-30%" y="-30%" width="160%" height="160%"><feGaussianBlur stdDeviation="4"/></filter>
+                </defs>
+                <circle class="ring-track" cx="80" cy="80" r="64" />
+                <circle class="ring-glow" id="ring-glow" cx="80" cy="80" r="64" filter="url(#ringGlow)" />
+                <circle class="ring-arc" id="ring-arc" cx="80" cy="80" r="64" />
+              </svg>
+              <div class="ring-center">
+                <span class="ring-value" id="ring-value">—</span>
+                <span class="ring-sub" id="ring-sub">N* —</span>
+              </div>
+            </div>
+            <div class="health-side">
+              <h2>Saúde Global</h2>
+              <div class="pill-stack">
+                <span class="mini-pill" id="mp-turn"><b>Turno</b><span>—</span></span>
+                <span class="mini-pill" id="mp-eco"><b>Economia</b><span>—</span></span>
+                <span class="mini-pill" id="mp-runs"><b>Execuções</b><span>—</span></span>
+              </div>
+              <span class="reco" id="reco-badge">—</span>
+            </div>
+          </article>
+
+          <article class="glass card history-card">
+            <div class="card-head">
+              <h2>Histórico N*</h2>
+              <span class="hint">3s / amostra</span>
+            </div>
+            <div class="chart" id="history-chart"></div>
+          </article>
+        </div>
+
+        <article class="glass card policy-card">
+          <div class="policy-head">
+            <div>
+              <h2>Política Global</h2>
+              <p class="hint">Aplicada via <code>~/.pctx</code> sem configurar pastas por projeto.</p>
+            </div>
+            <div class="btn-row">
+              <button class="btn btn-glass" id="btn-refresh" type="button">Atualizar</button>
+              <button class="btn btn-tint" id="btn-compile-handoff" type="button">Handoff</button>
+            </div>
+          </div>
+          <div class="seg-wrap">
+            <div class="seg glass-pill" id="preset-seg" role="radiogroup" aria-label="Preset">
+              <span class="slider" id="preset-slider"></span>
+              <button type="button" data-preset="observe">Observe</button>
+              <button type="button" data-preset="balanced">Balanced</button>
+              <button type="button" data-preset="economy">Economy</button>
+              <button type="button" data-preset="fortress">Fortress</button>
+            </div>
+            <p class="preset-desc" id="preset-desc">—</p>
+          </div>
+        </article>
+
+        <div class="grid row-4">
+          <article class="glass mini">
+            <span class="mini-label">Saturação · p_tok</span>
+            <span class="mini-value" id="m-ptok">—</span>
+            <span class="bar"><i id="b-ptok"></i></span>
+            <span class="mini-sub">Orçamento de tokens ocupado</span>
+          </article>
+          <article class="glass mini">
+            <span class="mini-label">Risco · risk_h</span>
+            <span class="mini-value" id="m-risk">—</span>
+            <span class="bar"><i id="b-risk" class="c-amber"></i></span>
+            <span class="mini-sub">Perda estimada de qualidade</span>
+          </article>
+          <article class="glass mini">
+            <span class="mini-label">Drift · d_drift</span>
+            <span class="mini-value" id="m-drift">—</span>
+            <span class="bar"><i id="b-drift" class="c-violet"></i></span>
+            <span class="mini-sub">Desvio do objetivo original</span>
+          </article>
+          <article class="glass mini">
+            <span class="mini-label">Economia</span>
+            <span class="mini-value" id="m-eco">—</span>
+            <span class="bar"><i id="b-eco" class="c-emerald"></i></span>
+            <span class="mini-sub" id="m-eco-sub">—</span>
+          </article>
+        </div>
+
+        <article class="glass dock">
+          <div class="dock-text">
+            <strong>Guards em tempo real</strong>
+            <span id="dock-sub">Fechar a janela mantém o pctx ativo na bandeja do sistema.</span>
+          </div>
+          <label class="ios-switch" aria-label="Guards ativos">
+            <input type="checkbox" id="sw-guards" checked />
+            <span class="track"><span class="knob"></span></span>
+          </label>
+        </article>
+      </section>
+
+      <!-- ============ POLÍTICA ============ -->
+      <section class="view" id="view-policy">
+        <div class="grid cols-2">
+          <article class="glass card">
+            <div class="card-head"><h2>Controle de Acesso</h2><span class="badge" id="policy-dirty-pill">Sincronizado</span></div>
+            <div class="acl-group"><label>allowed_roots</label><div class="chips" id="acl-allowed_roots"></div>
+              <div class="inline-form"><input type="text" placeholder="crates/** ou src/**" data-acl-input="allowed_roots" /><button class="btn btn-glass" data-acl-add="allowed_roots" type="button">Adicionar</button></div></div>
+            <div class="acl-group"><label>readonly_paths</label><div class="chips" id="acl-readonly_paths"></div>
+              <div class="inline-form"><input type="text" placeholder="Cargo.lock ou docs/**" data-acl-input="readonly_paths" /><button class="btn btn-glass" data-acl-add="readonly_paths" type="button">Adicionar</button></div></div>
+            <div class="acl-group"><label>denied_paths</label><div class="chips" id="acl-denied_paths"></div>
+              <div class="inline-form"><input type="text" placeholder=".env, *.pem, secrets/**" data-acl-input="denied_paths" /><button class="btn btn-glass" data-acl-add="denied_paths" type="button">Adicionar</button></div></div>
+          </article>
+
+          <article class="glass card">
+            <div class="card-head"><h2>Guards &amp; Isolamento</h2><button class="btn btn-tint" id="btn-save-policy" type="button">Salvar policy.toml</button></div>
+            <div class="toggle-list" id="policy-toggles"></div>
+          </article>
+        </div>
+
+        <div class="grid row-4">
+          <label class="glass mini field"><span class="mini-label">context_slice</span><input type="number" id="budget-slice" min="500" step="100" value="3500" /><span class="mini-sub">max tokens</span></label>
+          <label class="glass mini field"><span class="mini-label">handoff</span><input type="number" id="budget-handoff" min="300" step="100" value="1500" /><span class="mini-sub">max tokens</span></label>
+          <label class="glass mini field"><span class="mini-label">browser_snapshot</span><input type="number" id="budget-browser" min="200" step="50" value="800" /><span class="mini-sub">max tokens</span></label>
+          <label class="glass mini field"><span class="mini-label">expanded_lines</span><input type="number" id="budget-lines" min="10" step="5" value="60" /><span class="mini-sub">max linhas</span></label>
+        </div>
+
+        <article class="glass card">
+          <div class="card-head"><h2>Preview <code>policy.toml</code></h2></div>
+          <pre class="code" id="policy-toml-preview"></pre>
+        </article>
+      </section>
+
+      <!-- ============ MODELOS ============ -->
+      <section class="view" id="view-models">
+        <article class="glass card">
+          <div class="card-head">
+            <div><h2>Hardware Nativo</h2><p class="hint" id="probe-summary">Aguardando diagnóstico...</p></div>
+            <div class="btn-row">
+              <button class="btn btn-glass" id="btn-reprobe" type="button">Atualizar</button>
+              <button class="btn btn-danger" id="btn-unload-all" type="button">Unload RAM</button>
+            </div>
+          </div>
+          <div class="grid row-4 tight" id="probe-metrics"></div>
+        </article>
+
+        <article class="glass card">
+          <div class="card-head"><div><h2>Catálogo de Micro-Modelos</h2><p class="hint" id="runtime-summary">Estado do runtime e verificação SHA-256.</p></div></div>
+          <div class="list" id="models-list"></div>
+        </article>
+      </section>
+
+      <!-- ============ SWARM ============ -->
+      <section class="view" id="view-swarm">
+        <div class="grid cols-2">
+          <article class="glass card">
+            <div class="card-head"><h2>Sessões Swarm</h2><span class="badge" id="swarm-count-pill">0</span></div>
+            <div class="list" id="swarm-sessions-wrap"></div>
+          </article>
+          <article class="glass card">
+            <div class="card-head"><h2>Receitas de Browser</h2><input class="search" type="search" id="recipe-filter" placeholder="Buscar..." /></div>
+            <div class="list" id="recipes-list"></div>
+          </article>
+        </div>
+        <article class="glass card">
+          <div class="card-head"><h2>Blackboard Compartilhado</h2><input class="search" type="search" id="blackboard-filter" placeholder="Filtrar chave, agente ou namespace..." /></div>
+          <div class="list" id="blackboard-list"></div>
+        </article>
+      </section>
+
+    </div>
+  </div>
+
+  <div class="toasts" id="toast-container" aria-live="polite"></div>
+  <script src="app.js"></script>
+</body>
+</html>
