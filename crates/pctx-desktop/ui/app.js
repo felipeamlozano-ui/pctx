@@ -29,6 +29,10 @@
       title: "Modelos Locais",
       subtitle: "Diagnóstico pctx probe, integridade SHA-256 e gerenciamento de RAM/VRAM.",
     },
+    studio: {
+      title: "Studio — Director Mode",
+      subtitle: "Preview isolado, timeline scrubber ao vivo, Asset Board e Visual Critic CDP.",
+    },
   };
 
   const PRESET_DEFAULTS = {
@@ -471,6 +475,10 @@
     socket.addEventListener("message", (event) => {
       try {
         const msg = JSON.parse(event.data);
+        if (msg && msg.type === "studio_job") {
+          handleStudioJobEvent(msg);
+          return;
+        }
         applyTelemetryPayload(msg);
       } catch {
         // Ignore malformed frames
@@ -1282,6 +1290,330 @@
     label.textContent = state.paused ? "Resume Guards (ON)" : "Pause / Kill-Switch";
   }
 
+  /* ---------- Studio — Director Mode ---------- */
+
+  const studioState = {
+    projectDir: "/tmp/pctx-studio-v4-e2e",
+    previewUrl: "",
+    tier: "RustFallback",
+    playing: false,
+    playTimer: null,
+    shotlist: {
+      project: "VoltGrid Demo",
+      tier: "hybrid",
+      archetype: "Dark-First Precision + Editorial",
+      chapters: [
+        { id: "hero", title: "Hero Stage", rig: "LayeredStageRig", approved: true },
+        { id: "engineering", title: "Engineering Depth", rig: "DepthParallaxRig", approved: false },
+        { id: "telemetry", title: "Telemetria ao Vivo", rig: "SceneTransitionRig", approved: false },
+      ],
+      assets: [
+        { id: "hero-keyframe", name: "hero-keyframe.png", path: "assets/hero-keyframe.png", url: "" },
+        { id: "vault-cutaway", name: "vault-cutaway.png", path: "assets/vault-cutaway.png", url: "" },
+      ],
+    },
+    config: {
+      smoothScroll: { lerp: 0.1, duration: 1.1 },
+      filmGrainOpacity: 0.03,
+      chapters: [
+        { id: "hero", start: 0, end: 0.34, paletteOverride: null, parallax: { bg: -0.18, midground: 0.08, foreground: 0.18, hud: 0 } },
+        { id: "engineering", start: 0.34, end: 0.68, paletteOverride: null, parallax: { bg: -0.18, midground: 0.08, foreground: 0.18, hud: 0 } },
+        { id: "telemetry", start: 0.68, end: 1.0, paletteOverride: null, parallax: { bg: -0.18, midground: 0.08, foreground: 0.18, hud: 0 } },
+      ],
+      reducedMotionFallback: true,
+    },
+    jobs: [],
+  };
+
+  function postToDirector(payload) {
+    const iframe = document.getElementById("studio-iframe");
+    if (!iframe || !iframe.contentWindow) return;
+    try {
+      iframe.contentWindow.postMessage({ channel: "pctx-studio-director", ...payload }, "*");
+    } catch {
+      // ignore cross-origin restrictions in offline mode
+    }
+  }
+
+  function handleStudioJobEvent(ev) {
+    const idx = studioState.jobs.findIndex((j) => j.job_id === ev.job_id);
+    if (idx >= 0) {
+      studioState.jobs[idx] = { ...studioState.jobs[idx], ...ev };
+    } else {
+      studioState.jobs.unshift(ev);
+    }
+    studioState.jobs = studioState.jobs.slice(0, 8);
+    renderStudioJobs();
+  }
+
+  function renderStudioJobs() {
+    const badge = document.getElementById("studio-jobs-badge");
+    const list = document.getElementById("studio-job-list");
+    if (!badge || !list) return;
+    const active = studioState.jobs.filter((j) => j.status === "queued" || j.status === "running").length;
+    badge.textContent = `${active} job${active === 1 ? "" : "s"} ativo${active === 1 ? "" : "s"}`;
+    if (studioState.jobs.length === 0) {
+      list.innerHTML = "";
+      return;
+    }
+    list.innerHTML = studioState.jobs
+      .map(
+        (j) => `
+      <div class="studio-chapter-item">
+        <div class="studio-chapter-head">
+          <span class="mono">${j.kind || "job"} · ${j.job_id}</span>
+          <span class="muted">${j.status} (${j.pct ?? 0}% · ${j.stage || ""})</span>
+        </div>
+        <div class="studio-job-bar"><div class="studio-job-fill" style="width:${Math.max(0, Math.min(100, j.pct || 0))}%"></div></div>
+      </div>`
+      )
+      .join("");
+  }
+
+  function renderStudioStoryboard() {
+    const chEl = document.getElementById("studio-chapter-list");
+    const markersEl = document.getElementById("studio-markers");
+    if (chEl) {
+      const chapters = studioState.shotlist?.chapters || [];
+      chEl.innerHTML = chapters
+        .map(
+          (ch, idx) => `
+        <div class="studio-chapter-item">
+          <div class="studio-chapter-head">
+            <strong>${ch.title || ch.id}</strong>
+            <label style="display:flex;align-items:center;gap:6px;font-size:12px;">
+              <input type="checkbox" data-studio-approve="${idx}" ${ch.approved ? "checked" : ""} />
+              Aprovado
+            </label>
+          </div>
+          <div class="muted mono" style="font-size:11px;margin-top:4px;">${ch.rig || ""}</div>
+        </div>`
+        )
+        .join("");
+    }
+    if (markersEl) {
+      const cfgChapters = studioState.config?.chapters || [];
+      markersEl.innerHTML = cfgChapters
+        .map((c) => {
+          const left = Math.round((Number(c.start) || 0) * 100);
+          return `<span class="studio-marker" style="left:${Math.max(4, Math.min(96, left))}%">${c.id}</span>`;
+        })
+        .join("");
+    }
+  }
+
+  function renderStudioAssets() {
+    const el = document.getElementById("studio-asset-list");
+    if (!el) return;
+    const assets = studioState.assets || studioState.shotlist?.assets || [];
+    el.innerHTML = assets
+      .map((a) => {
+        const path = a.path || a.source_path || "";
+        const name = a.name || a.id || path;
+        const thumb = a.url ? `<img class="studio-thumb" src="http://127.0.0.1:4200${a.url}" alt="${name}" />` : `<div class="studio-thumb"></div>`;
+        return `
+      <div class="studio-asset-item">
+        <div class="studio-asset-row">
+          ${thumb}
+          <div>
+            <div style="font-size:12.5px;font-weight:600;">${name}</div>
+            <div class="muted mono" style="font-size:11px;">${path}</div>
+          </div>
+        </div>
+        <div class="studio-asset-actions">
+          <button class="btn btn-secondary btn-sm" data-studio-job="cutout" data-studio-input="${path}" type="button">Cutout</button>
+          <button class="btn btn-secondary btn-sm" data-studio-job="depth" data-studio-input="${path}" type="button">Depth</button>
+          <button class="btn btn-secondary btn-sm" data-studio-job="optimize" data-studio-input="${path}" type="button">Optimize</button>
+          <button class="btn btn-secondary btn-sm" data-studio-job="slice-video" data-studio-input="${path}" type="button">Slice Video</button>
+        </div>
+      </div>`;
+      })
+      .join("");
+  }
+
+  function syncStudioConfigInputs() {
+    const g = studioState.config?.filmGrainOpacity ?? 0.03;
+    const l = studioState.config?.smoothScroll?.lerp ?? 0.1;
+    const p = studioState.config?.chapters?.[0]?.parallax?.foreground ?? 0.18;
+    const grainEl = document.getElementById("studio-grain");
+    const lerpEl = document.getElementById("studio-lerp");
+    const parEl = document.getElementById("studio-parallax");
+    if (grainEl) grainEl.value = String(g);
+    if (lerpEl) lerpEl.value = String(l);
+    if (parEl) parEl.value = String(p);
+    document.getElementById("studio-grain-val").textContent = Number(g).toFixed(3);
+    document.getElementById("studio-lerp-val").textContent = Number(l).toFixed(2);
+    document.getElementById("studio-parallax-val").textContent = Number(p).toFixed(2);
+  }
+
+  async function refreshStudioDoctor() {
+    const res = await callIpc("studio_doctor");
+    const badge = document.getElementById("studio-tier-badge");
+    if (!badge) return;
+    if (res && res.tier) {
+      studioState.tier = res.tier;
+      badge.textContent = `Tier: ${res.tier}`;
+    } else {
+      badge.textContent = "Tier: Demo Mode";
+    }
+  }
+
+  function initStudio() {
+    const dirInput = document.getElementById("studio-project-dir");
+    if (!dirInput) return;
+    dirInput.value = studioState.projectDir;
+    renderStudioStoryboard();
+    renderStudioAssets();
+    renderStudioJobs();
+    syncStudioConfigInputs();
+    refreshStudioDoctor();
+
+    document.getElementById("btn-studio-open").addEventListener("click", async () => {
+      const dir = dirInput.value.trim();
+      if (!dir) return;
+      studioState.projectDir = dir;
+      const res = await callIpc("studio_open_project", { projectDir: dir });
+      if (res && res.ok) {
+        if (res.shotlist) studioState.shotlist = res.shotlist;
+        if (res.config) studioState.config = res.config;
+        studioState.assets = res.assets || [];
+        studioState.previewUrl = `http://127.0.0.1:4200${res.preview_url || "/studio-preview/index.html"}`;
+        document.getElementById("studio-iframe").src = studioState.previewUrl;
+        document.getElementById("studio-preview-meta").textContent = res.project_dir;
+        renderStudioStoryboard();
+        renderStudioAssets();
+        syncStudioConfigInputs();
+        toast("Projeto Studio aberto no Director Mode.", "ok");
+      } else {
+        toast("Daemon offline ou diretório inválido (Demo Mode ativo).", "warn");
+      }
+    });
+
+    document.getElementById("btn-studio-setup").addEventListener("click", async () => {
+      const res = await callIpc("studio_enqueue_job", { job: { kind: "setup", tier: "auto" } });
+      if (res && res.job_id) {
+        handleStudioJobEvent({ ...res, pct: 0, stage: "queued" });
+        toast(`Setup venv enfileirado: ${res.job_id}`, "info");
+      } else {
+        toast("Modo Demo: setup venv requer daemon online.", "warn");
+      }
+    });
+
+    document.getElementById("btn-studio-reload").addEventListener("click", () => {
+      const iframe = document.getElementById("studio-iframe");
+      if (iframe && studioState.previewUrl) iframe.src = `${studioState.previewUrl}?t=${Date.now()}`;
+    });
+
+    document.querySelectorAll("[data-studio-vp]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const iframe = document.getElementById("studio-iframe");
+        const vp = btn.dataset.studioVp;
+        iframe.classList.remove("vp-desktop", "vp-mobile");
+        if (vp === "mobile") iframe.classList.add("vp-mobile");
+        else iframe.classList.add("vp-desktop");
+      });
+    });
+
+    const scrubber = document.getElementById("studio-scrubber");
+    const pctLabel = document.getElementById("studio-scrubber-pct");
+    scrubber.addEventListener("input", () => {
+      const pct = Number(scrubber.value) || 0;
+      pctLabel.textContent = `${pct.toFixed(0)}%`;
+      postToDirector({ type: "set_scroll", progress: pct / 100 });
+    });
+
+    const playBtn = document.getElementById("btn-studio-play");
+    playBtn.addEventListener("click", () => {
+      studioState.playing = !studioState.playing;
+      playBtn.textContent = studioState.playing ? "Pause" : "Play";
+      postToDirector({ type: "set_paused", paused: !studioState.playing });
+      if (studioState.playTimer) {
+        clearInterval(studioState.playTimer);
+        studioState.playTimer = null;
+      }
+      if (studioState.playing) {
+        studioState.playTimer = setInterval(() => {
+          const next = (Number(scrubber.value) + 1) % 101;
+          scrubber.value = String(next);
+          pctLabel.textContent = `${next}%`;
+          postToDirector({ type: "set_scroll", progress: next / 100 });
+        }, 120);
+      }
+    });
+
+    const applyLiveCfg = () => {
+      const grain = Number(document.getElementById("studio-grain").value);
+      const lerp = Number(document.getElementById("studio-lerp").value);
+      const fg = Number(document.getElementById("studio-parallax").value);
+      studioState.config.filmGrainOpacity = grain;
+      studioState.config.smoothScroll.lerp = lerp;
+      (studioState.config.chapters || []).forEach((ch) => {
+        if (ch.parallax) ch.parallax.foreground = fg;
+      });
+      syncStudioConfigInputs();
+      postToDirector({ type: "apply_config", config: studioState.config });
+    };
+    ["studio-grain", "studio-lerp", "studio-parallax"].forEach((id) => {
+      document.getElementById(id).addEventListener("input", applyLiveCfg);
+    });
+
+    document.getElementById("btn-studio-save-config").addEventListener("click", async () => {
+      const res = await callIpc("studio_save_config", {
+        projectDir: studioState.projectDir,
+        config: studioState.config,
+      });
+      toast(res && res.ok ? "studio.config.json salvo atomicamente." : "Config atualizada em memória (Demo Mode).", res && res.ok ? "ok" : "warn");
+    });
+
+    document.getElementById("studio-chapter-list").addEventListener("change", async (ev) => {
+      const idx = ev.target.dataset?.studioApprove;
+      if (idx === undefined) return;
+      const ch = studioState.shotlist.chapters[Number(idx)];
+      if (!ch) return;
+      ch.approved = Boolean(ev.target.checked);
+      const res = await callIpc("studio_save_shotlist", {
+        projectDir: studioState.projectDir,
+        shotlist: studioState.shotlist,
+      });
+      toast(res && res.ok ? `Capítulo "${ch.title}" atualizado em shotlist.json.` : "Aprovação atualizada em Demo Mode.", res && res.ok ? "ok" : "info");
+    });
+
+    document.getElementById("studio-asset-list").addEventListener("click", async (ev) => {
+      const btn = ev.target.closest("[data-studio-job]");
+      if (!btn) return;
+      const kind = btn.dataset.studioJob;
+      const rel = btn.dataset.studioInput || "";
+      const fullInput = rel.startsWith("/") ? rel : `${studioState.projectDir}/${rel}`;
+      const job = { kind, input: fullInput };
+      if (kind === "cutout") job.output = fullInput.replace(/\.[^.]+$/, "-cutout.png");
+      if (kind === "depth") job.output = fullInput.replace(/\.[^.]+$/, "-depth.png");
+      if (kind === "optimize") job.out_dir = `${studioState.projectDir}/assets/optimized`;
+      if (kind === "slice-video") job.out_dir = `${studioState.projectDir}/assets/sequence`;
+      const res = await callIpc("studio_enqueue_job", { job });
+      if (res && res.job_id) {
+        handleStudioJobEvent({ ...res, pct: 0, stage: "queued" });
+        toast(`Job ${kind} iniciado (${res.job_id}).`, "ok");
+      } else {
+        toast(`Demo Mode: job ${kind} requer daemon online.`, "warn");
+      }
+    });
+
+    document.getElementById("btn-studio-audit").addEventListener("click", async () => {
+      const box = document.getElementById("studio-audit-box");
+      box.innerHTML = `<span class="muted">Executando Visual Critic (CDP)...</span>`;
+      const targetUrl = studioState.previewUrl || "http://127.0.0.1:4200/studio-preview/index.html";
+      const res = await callIpc("studio_run_visual_audit", {
+        url: targetUrl,
+        outDir: `${studioState.projectDir}/captures`,
+      });
+      if (res && typeof res.passed === "boolean") {
+        box.innerHTML = `<strong>${res.passed ? "PASS" : "ISSUES"}</strong> · ${(res.issues || []).length} issue(s) · ${(res.captures || []).length} captura(s)`;
+      } else {
+        box.innerHTML = `<span class="muted">Visual Critic requer Chromium CDP ativo ou CLI <code>pctx browser audit-visual</code>.</span>`;
+      }
+    });
+  }
+
   /* ---------- Bootstrap ---------- */
 
   function init() {
@@ -1292,6 +1624,7 @@
     renderSwarm();
     renderRecipes();
     renderModels();
+    initStudio();
     updateKillUi();
     syncTray();
     connectWebSocket();

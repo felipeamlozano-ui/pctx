@@ -29,7 +29,7 @@
       "menuOnLeftClick": false
     },
     "security": {
-      "csp": "default-src 'self'; connect-src 'self' http://127.0.0.1:4200 ws://127.0.0.1:4200; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' data:"
+      "csp": "default-src 'self'; connect-src 'self' http://127.0.0.1:4200 ws://127.0.0.1:4200; frame-src 'self' http://127.0.0.1:4200; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' data: blob: http://127.0.0.1:4200; media-src 'self' blob: http://127.0.0.1:4200"
     }
   },
   "bundle": {

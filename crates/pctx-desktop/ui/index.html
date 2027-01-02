@@ -66,6 +66,14 @@
           </svg>
           <span>Modelos Locais</span>
         </button>
+
+        <button class="nav-item" data-view="studio">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8">
+            <rect x="2" y="4" width="20" height="14" rx="2" />
+            <path d="M8 21h8M12 18v3M10 9l5 3-5 3V9z" />
+          </svg>
+          <span>Studio (Director)</span>
+        </button>
       </nav>
 
       <div class="sidebar-footer">
@@ -384,6 +392,94 @@
                 </thead>
                 <tbody id="models-tbody"></tbody>
               </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- VIEW 6: Studio — Director Mode -->
+        <section class="view" id="view-studio">
+          <div class="card">
+            <div class="studio-toolbar">
+              <input type="text" id="studio-project-dir" placeholder="/caminho/do/projeto (ex.: /tmp/pctx-studio-v4-e2e)" />
+              <button class="btn btn-primary btn-sm" id="btn-studio-open" type="button">Abrir Projeto</button>
+              <span class="pill pill-info" id="studio-tier-badge">Tier: Demo</span>
+              <button class="btn btn-secondary btn-sm" id="btn-studio-setup" type="button">Setup Venv</button>
+              <span class="pill pill-ok" id="studio-jobs-badge">0 jobs ativos</span>
+            </div>
+            <div class="studio-job-list" id="studio-job-list" style="margin-top: 10px;"></div>
+          </div>
+
+          <div class="studio-grid">
+            <!-- Coluna Esquerda: Storyboard & Asset Board -->
+            <div class="card">
+              <div class="card-head">
+                <div>
+                  <h2>Storyboard</h2>
+                  <p class="muted">Aprove capítulos do <code>shotlist.json</code>.</p>
+                </div>
+              </div>
+              <div class="studio-chapter-list" id="studio-chapter-list"></div>
+
+              <div class="card-head" style="margin-top: 16px;">
+                <div>
+                  <h2>Asset Board</h2>
+                  <p class="muted">Ações locais de 1 clique via jobs assíncronos.</p>
+                </div>
+              </div>
+              <div class="studio-asset-list" id="studio-asset-list"></div>
+            </div>
+
+            <!-- Área Principal: Palco ao Vivo + Timeline Scrubber + Visual Critic -->
+            <div class="card">
+              <div class="card-head">
+                <div>
+                  <h2>Palco ao Vivo</h2>
+                  <p class="muted" id="studio-preview-meta">Preview isolado via <code>/studio-preview/index.html</code>.</p>
+                </div>
+                <div class="btn-group">
+                  <button class="btn btn-secondary btn-sm" data-studio-vp="desktop" type="button">Desktop 1440px</button>
+                  <button class="btn btn-secondary btn-sm" data-studio-vp="mobile" type="button">Mobile 360px</button>
+                  <button class="btn btn-secondary btn-sm" data-studio-vp="fit" type="button">Fit</button>
+                  <button class="btn btn-secondary btn-sm" id="btn-studio-reload" type="button">Recarregar</button>
+                </div>
+              </div>
+
+              <div class="studio-stage-wrap">
+                <iframe id="studio-iframe" class="studio-iframe vp-desktop" title="Studio Live Preview" sandbox="allow-scripts allow-same-origin"></iframe>
+              </div>
+
+              <div class="studio-timeline">
+                <div class="studio-scrubber-row">
+                  <button class="btn btn-primary btn-sm" id="btn-studio-play" type="button">Play</button>
+                  <input type="range" id="studio-scrubber" min="0" max="100" step="0.5" value="0" />
+                  <span class="mono" id="studio-scrubber-pct">0%</span>
+                </div>
+                <div class="studio-markers" id="studio-markers"></div>
+
+                <div class="studio-controls-grid">
+                  <label class="field">
+                    <span><code>filmGrainOpacity</code> (<span id="studio-grain-val">0.03</span>)</span>
+                    <input type="range" id="studio-grain" min="0" max="0.12" step="0.005" value="0.03" />
+                  </label>
+                  <label class="field">
+                    <span><code>smoothScroll.lerp</code> (<span id="studio-lerp-val">0.10</span>)</span>
+                    <input type="range" id="studio-lerp" min="0.04" max="0.50" step="0.02" value="0.10" />
+                  </label>
+                  <label class="field">
+                    <span><code>parallax.fg</code> (<span id="studio-parallax-val">0.18</span>)</span>
+                    <input type="range" id="studio-parallax" min="0" max="0.50" step="0.02" value="0.18" />
+                  </label>
+                </div>
+
+                <div class="btn-group" style="margin-top: 12px;">
+                  <button class="btn btn-primary btn-sm" id="btn-studio-save-config" type="button">Salvar Config</button>
+                  <button class="btn btn-secondary btn-sm" id="btn-studio-audit" type="button">Auditar Cenas (CDP)</button>
+                </div>
+              </div>
+
+              <div class="studio-audit-box" id="studio-audit-box">
+                <span class="muted">Visual Critic pronto. Clique em <strong>Auditar Cenas (CDP)</strong> para verificar colisões, overflow, console e <code>count-up</code>.</span>
+              </div>
             </div>
           </div>
         </section>

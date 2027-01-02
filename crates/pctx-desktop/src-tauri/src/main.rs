@@ -247,6 +247,81 @@ async fn unload_local_model(
 }
 
 #[tauri::command]
+async fn studio_doctor(state: State<'_, AppState>) -> Result<Value, String> {
+    daemon_json(&state.http, Method::GET, "/api/studio/doctor", None).await
+}
+
+#[tauri::command]
+async fn studio_open_project(
+    state: State<'_, AppState>,
+    project_dir: String,
+) -> Result<Value, String> {
+    daemon_json(
+        &state.http,
+        Method::POST,
+        "/api/studio/project/open",
+        Some(json!({ "project_dir": project_dir })),
+    )
+    .await
+}
+
+#[tauri::command]
+async fn studio_save_config(
+    state: State<'_, AppState>,
+    project_dir: Option<String>,
+    config: Value,
+) -> Result<Value, String> {
+    daemon_json(
+        &state.http,
+        Method::PUT,
+        "/api/studio/project/config",
+        Some(json!({ "project_dir": project_dir, "config": config })),
+    )
+    .await
+}
+
+#[tauri::command]
+async fn studio_save_shotlist(
+    state: State<'_, AppState>,
+    project_dir: Option<String>,
+    shotlist: Value,
+) -> Result<Value, String> {
+    daemon_json(
+        &state.http,
+        Method::PUT,
+        "/api/studio/project/shotlist",
+        Some(json!({ "project_dir": project_dir, "shotlist": shotlist })),
+    )
+    .await
+}
+
+#[tauri::command]
+async fn studio_enqueue_job(state: State<'_, AppState>, job: Value) -> Result<Value, String> {
+    daemon_json(&state.http, Method::POST, "/api/studio/jobs", Some(job)).await
+}
+
+#[tauri::command]
+async fn studio_list_jobs(state: State<'_, AppState>) -> Result<Value, String> {
+    daemon_json(&state.http, Method::GET, "/api/studio/jobs", None).await
+}
+
+#[tauri::command]
+async fn studio_run_visual_audit(
+    state: State<'_, AppState>,
+    url: String,
+    out_dir: String,
+    cdp_url: Option<String>,
+) -> Result<Value, String> {
+    daemon_json(
+        &state.http,
+        Method::POST,
+        "/api/studio/audit-visual",
+        Some(json!({ "url": url, "out_dir": out_dir, "cdp_url": cdp_url })),
+    )
+    .await
+}
+
+#[tauri::command]
 fn update_tray_status(
     state: State<'_, AppState>,
     preset: String,
@@ -421,6 +496,13 @@ fn main() {
             get_local_models,
             probe_hardware,
             unload_local_model,
+            studio_doctor,
+            studio_open_project,
+            studio_save_config,
+            studio_save_shotlist,
+            studio_enqueue_job,
+            studio_list_jobs,
+            studio_run_visual_audit,
             update_tray_status,
         ])
         .run(tauri::generate_context!())
