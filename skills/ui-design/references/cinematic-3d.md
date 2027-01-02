@@ -33,6 +33,7 @@ Carregue este módulo obrigatoriamente para projetos **Tier 2** (Editorial Scrol
 Apenas **2 geometrias de palco válidas** em Heroes e capítulos pinados:
 
 1. **Palco Central (estilo Oakberry / Apple):** protagonista centralizado na viewport + tipografia monumental **atrás** dele (`z-index` inferior) + HUD/métricas/CTA ancorados estritamente nas bordas (topo, rodapé ou cantos com margem segura). **Proibido** passar títulos, parágrafos ou botões por cima do corpo do produto.
+   - **Primeira Dobra Inteira (`1280×720` e `1440×900`):** limitar o palco visual do protagonista a **`max-height: 52vh–58vh`** (o `LayeredStageRig.js` já aplica `55vh` por padrão) para que **protagonista recortado + tipografia de profundidade + headline + CTA principal** apareçam juntos já no frame `0`, sem empurrar título nem CTA para fora da tela em laptops `720p`.
 2. **Palco Split 50/50:** bloco editorial travado em `max-width: 44%` de um lado e protagonista deslocado fisicamente para o lado oposto (no CSS ou no espaço de câmera), mantendo corredor de respiro livre entre eles. No mobile (`<= 768px`), **empilhar verticalmente** (visual no topo, copy abaixo) sem sobreposição.
 
 - **Transições Sequenciais de Capítulo (Proibido Encavalamento):** em seções pinadas com múltiplos capítulos, o capítulo `N` deve concluir **totalmente** sua saída (`opacity: 0` + deslocamento fora da zona) **antes** do capítulo `N+1` começar a entrar (`opacity: 0 → 1`). Nunca fazer crossfade sobreposto no mesmo espaço de texto.

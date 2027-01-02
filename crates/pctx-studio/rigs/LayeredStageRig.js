@@ -8,6 +8,7 @@
 export function createLayeredStageRig(container, options = {}) {
   const cfg = {
     filmGrainOpacity: options.filmGrainOpacity ?? 0.03,
+    protagonistMaxHeight: options.protagonistMaxHeight ?? "55vh",
     parallax: {
       bg: options.parallax?.bg ?? -0.18,
       midground: options.parallax?.midground ?? 0.08,
@@ -32,6 +33,17 @@ export function createLayeredStageRig(container, options = {}) {
   if (layers.grain) {
     layers.grain.style.opacity = String(Math.max(0, Math.min(0.15, cfg.filmGrainOpacity)));
     layers.grain.style.pointerEvents = "none";
+  }
+
+  // Above-the-fold rule (1280x720 & 1440x900): cap protagonist stage to 52vh-58vh
+  // so cutout + depth typography + headline + primary CTA stay visible on frame 0.
+  if (layers.mid && cfg.protagonistMaxHeight) {
+    layers.mid.style.maxHeight = cfg.protagonistMaxHeight;
+    layers.mid.querySelectorAll("img, picture, canvas").forEach((el) => {
+      el.style.maxHeight = cfg.protagonistMaxHeight;
+      el.style.width = "auto";
+      el.style.objectFit = "contain";
+    });
   }
 
   function applyProgress(rawProgress) {
