@@ -19,16 +19,18 @@ Antes de escrever qualquer componente, layout ou tela, defina explicitamente:
 2. **Seletor de Tier de Produção (declarar explicitamente no `DESIGN.md`):**
    - **Tier 1 — Functional Precision:** Dashboards, painéis internos, CRMs e ferramentas diárias (rápido, denso, zero peso 3D desnecessário).
    - **Tier 2 — Editorial Scrollytelling:** Landing pages SaaS, portfólios e sites de marca com *smooth scroll*, seções pinadas, tipografia cinética e profundidade em camadas.
-   - **Tier 3 — Cinematic 3D / Flagship:** Sites de lançamento, vitrines de produto físico/hardware, e-commerce de impacto e experiências autorais — palco WebGL/3D sincronizado ao scroll, tipografia monumental atrás do sujeito, iluminação PBR de estúdio e transições de cena.
+   - **Tier 3 — Cinematic 3D / Flagship:** Sites de lançamento, vitrines de produto físico/hardware, e-commerce de impacto e experiências autorais — palco com renders de estúdio ou cena sincronizada ao scroll, tipografia monumental atrás do sujeito e transições de cena.
    - **Modo Híbrido (recomendado para produtos com plataforma):** Combinar **Tier 3** no Hero/Vitrine de Produto com **Tier 1** nas seções funcionais/dashboard da mesma página, mantendo transição visual coesa entre palco cinematográfico e área de precisão.
-3. **Arquétipo visual escolhido** (1 único arquétipo coerente com o domínio — consulte `references/archetypes.md`).
-4. **Tokens exatos em CSS Variables**:
+3. **Geometria de palco & alternância de atmosferas (obrigatório em Tier 2/3/Híbrido):** declarar explicitamente se cada capítulo usa **Palco Central** ou **Palco Split 50/50** (sem colisão entre copy e protagonista) e planejar a **alternância de atmosferas entre capítulos** (evitando páginas inteiras em uma única coluna monocromática monótona).
+4. **Fonte de ativos (*Studio Asset Pipeline*, obrigatório em Tier 2/3/Híbrido):** declarar antes de codar a origem real dos assets seguindo `references/cinematic-3d.md` — assets do usuário, **renders fotorrealistas gerados sob demanda com Nano Banana 3** (ou a ferramenta de geração de imagens disponível no ambiente), `<canvas>` scrub ou WebGL abstrato.
+5. **Arquétipo visual escolhido** (1 único arquétipo coerente com o domínio — consulte `references/archetypes.md`).
+6. **Tokens exatos em CSS Variables**:
    - Superfícies: canvas, primária, secundária e elevada.
    - Bordas: sutil, padrão e foco/ativa.
    - Texto: primário, secundário e muted.
    - Cor de destaque única (10% — reservada ao CTA principal e estados ativos críticos).
    - Cores semânticas de estado: sucesso, alerta, erro e informação.
-4. **Escala tipográfica** (máximo de **4 tamanhos** por tela), **escala de espaçamento** (`8 / 16 / 24px`), **raios concêntricos** (`R_externo = R_interno + padding`) e **estratégia de motion/scroll**.
+7. **Escala tipográfica** (máximo de **4 tamanhos** por tela), **escala de espaçamento** (`8 / 16 / 24px`), **raios concêntricos** (`R_externo = R_interno + padding`) e **estratégia de motion/scroll**.
 
 ### Fase 2 — Implementação Estrita
 
@@ -74,7 +76,8 @@ Todo código gerado deve:
 - **Layouts:** Proibido gerar automaticamente "Hero centralizado + 1 CTA + 3 cards idênticos com ícone". Proibido repetir exatamente o mesmo `border-radius: 16px`, mesmo `padding: 24px` e mesma `box-shadow` em todos os blocos — hierarquia nasce de contraste e variação intencional.
 - **Conteúdo:** Proibido copy genérica vazia ("Construa o futuro do trabalho", "Sua plataforma tudo-em-um"). Usar dados realistas (títulos longos, números quebrados, datas reais).
 - **Regra *Asset-First*:** Quando o projeto/usuário fornecer fotos, imagens de produto ou identidade real, construir a paleta, os recortes em camadas (tipografia display atrás do objeto/produto) e o hero ao redor desses assets reais em vez de substituí-los por ícones genéricos.
-- **Regra Anti-SVG Primitivo:** Proibido representar produtos físicos, hardware, embalagens ou dispositivos como retângulos/caixas SVG desenhadas à mão. Quando o projeto for Tier 2, Tier 3 ou Híbrido, seguir obrigatoriamente a hierarquia de ativos em `references/cinematic-3d.md`.
+- **Proibido Fake-3D Procedural de Produto:** Nunca modelar produtos físicos, hardware, embalagens, alimentos ou dispositivos com primitivas geométricas Three.js (`BoxGeometry`, `CylinderGeometry`, `SphereGeometry`) nem com retângulos SVG desenhados à mão.
+- **Studio Asset Pipeline obrigatório (Tier 2, Tier 3 e Híbrido):** Antes de codar, declarar na Fase 1 (`DESIGN.md`) a fonte real de assets seguindo `references/cinematic-3d.md`, incluindo **gerar renders fotorrealistas sob demanda com Nano Banana 3** (ou a ferramenta de geração de imagens disponível no ambiente) quando o usuário não fornecer fotos ou modelos `.glb`.
 
 ---
 
@@ -86,6 +89,6 @@ Carregue apenas os módulos necessários para a interface atual via `pctx skill 
 | :--- | :--- | :--- |
 | `foundations` | `references/foundations.md` | Refinamento visual em 6 camadas, paletas validadas, tipografia, raios concêntricos e composição *Asset-First*. |
 | `archetypes` | `references/archetypes.md` | Escolher o arquétipo visual do domínio do projeto (8 arquétipos). |
-| `motion-and-scroll` | `references/motion-and-scroll.md` | Micro-interações táteis, física de molas, *Elastic Pill* sem deformação ou animações de scroll. |
-| `cinematic-3d` | `references/cinematic-3d.md` | **Obrigatório** para projetos **Tier 2**, **Tier 3** ou **Modo Híbrido**: palco em 4 camadas, `Lenis` + `GSAP ScrollTrigger` + `Three.js`, PBR de estúdio, vista explodida e fallbacks. |
-| `checklists` | `references/checklists.md` | Antes de finalizar qualquer tela: WCAG AA, contraste, responsividade, `prefers-reduced-motion` e testes de estresse. |
+| `motion-and-scroll` | `references/motion-and-scroll.md` | Micro-interações táteis, física de molas, *Elastic Pill*, padrões de scroll e blindagem matemática (`rAF`/`clamp`). |
+| `cinematic-3d` | `references/cinematic-3d.md` | **Obrigatório** para projetos **Tier 2**, **Tier 3** ou **Modo Híbrido**: *Studio Asset Pipeline* (Nano Banana 3), zonas seguras sem colisão (Central / Split 50/50), alternância de atmosferas e tipografia cinética. |
+| `checklists` | `references/checklists.md` | Antes de finalizar qualquer tela: WCAG AA, contraste, responsividade, `prefers-reduced-motion`, zero fake-3D, zero colisão e testes de estresse. |

@@ -55,3 +55,17 @@ Usar no máximo **2–3 padrões por página** para manter coerência visual e p
 6. **`Tilt in`** — entrada em leve perspectiva 3D até assentar.
 7. **`Count up`** — animação numérica `tabular-nums` **1 única vez** ao entrar na viewport.
 8. **`Mask reveal`** — revelação via `clip-path` ou `overflow: hidden`.
+
+---
+
+## 5. Blindagem Matemática de Animações (Obrigatória)
+
+Todo `count-up`, interpolação de progresso ou tween customizado via `requestAnimationFrame` deve obrigatoriamente:
+
+1. **Inicializar `startTime` dentro do primeiro callback do `rAF`** — **nunca** misturar `performance.now()` externo com o timestamp recebido pelo callback do `rAF` (isso gera `elapsed < 0` e explode números negativos gigantes!).
+2. **Aplicar `clamp(0, 1)` estrito antes de qualquer easing:**
+   ```js
+   const t = Math.min(1, Math.max(0, elapsed / duration));
+   const eased = 1 - Math.pow(1 - t, 3);
+   ```
+3. **Escrever exatamente o valor final formatado** (`data-final-value`) ao atingir `t === 1` e disparar a animação **1 única vez** por entrada na viewport.

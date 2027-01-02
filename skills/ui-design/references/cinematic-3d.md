@@ -1,97 +1,60 @@
-# Experiências Cinematográficas, Scrollytelling & 3D/WebGL (Camada 2 — `cinematic-3d`)
+# Experiências Cinematográficas, Scrollytelling & Direção de Arte Flagship (Camada 2 — `cinematic-3d`)
 
-Carregue este módulo obrigatoriamente para projetos **Tier 2** (Editorial Scrollytelling), **Tier 3** (Cinematic 3D / Flagship) ou **Modo Híbrido** (Hero/Vitrine 3D + seções funcionais Tier 1).
-
----
-
-## 1. Arquitetura de Palco em 4 Camadas (Profundidade Editorial / Flagship)
-
-1. **Camada 0 — Atmosfera:** fundo reativo à paleta/capítulo atual + luz ambiente direcional ou shader/gradiente atmosférico sutil (nunca preto/branco chapado morto).
-2. **Camada 1 — Tipografia Monumental:** display *edge-to-edge* (`clamp(4rem, 14vw, 16rem)`, `letter-spacing` apertado, ex. `-0.04em`) posicionada **atrás** do sujeito principal para gerar profundidade real.
-3. **Camada 2 — Sujeito 3D / Parallax:** canvas `Three.js` com fundo transparente (`alpha: true`) ou recorte real em alta resolução flutuando **à frente** da tipografia, acompanhado de elementos satélites (peças, partículas, anéis de energia, ingredientes) em velocidades distintas de parallax.
-4. **Camada 3 — HUD Flutuante:** micro-rótulos técnicos, métricas vivas, pílulas e CTA principal em vidro sutil (`backdrop-filter`) sem bloquear o protagonista.
+Carregue este módulo obrigatoriamente para projetos **Tier 2** (Editorial Scrollytelling), **Tier 3** (Cinematic / Flagship) ou **Modo Híbrido** (Hero/Vitrine cinematográfica + seções funcionais Tier 1).
 
 ---
 
-## 2. Stack Cinematográfica Padrão
+## A. Studio Asset Pipeline (Hierarquia Obrigatória de Ativos)
 
-- **Scroll com inércia física:** `Lenis` sincronizado ao `requestAnimationFrame` / ticker do GSAP (evite scroll seco padrão em Tier 2/3):
-  ```js
-  const lenis = new Lenis({ duration: 1.15, smoothWheel: true });
-  lenis.on('scroll', ScrollTrigger.update);
-  gsap.ticker.add((time) => lenis.raf(time * 1000));
-  gsap.ticker.lagSmoothing(0);
-  ```
-- **Coreografia de cena:** `GSAP` + `ScrollTrigger` (`pin: true`, `scrub: 1`) acoplando o progresso do scroll (`0 → 1`) diretamente à câmera 3D, rotação do objeto, vista explodida (*exploded view*), revelação por `clip-path` e transição de iluminação entre capítulos.
-- **Motor 3D:**
-  - Sites estáticos sem build: `Three.js` via ES Modules / CDN (`esm.sh` ou `unpkg`) com `<script type="importmap">`:
-    ```html
-    <script type="importmap">
-    {
-      "imports": {
-        "three": "https://unpkg.com/three@0.170.0/build/three.module.js",
-        "three/addons/": "https://unpkg.com/three@0.170.0/examples/jsm/"
-      }
-    }
-    </script>
-    ```
-  - Projetos React / Next.js: `@react-three/fiber` + `@react-three/drei`.
+**Proibido Fake-3D Procedural de Produto:** nunca modele produtos físicos, hardware, embalagens, alimentos ou dispositivos usando primitivas geométricas Three.js (`BoxGeometry`, `CylinderGeometry`, `SphereGeometry`) nem retângulos SVG desenhados à mão.
+
+1. **Prioridade 1 — Assets reais do usuário:** modelos `.glb` / `.gltf` reais, fotos recortadas (PNG/WebP), renders de estúdio ou vídeos curtos fornecidos no projeto.
+2. **Prioridade 2 — Geração de Imagens Fotorrealistas via Nano Banana 3 (Asset-First Gerado por IA):**
+   - Quando o usuário não fornecer assets e o ambiente do agente dispuser de ferramenta de geração de imagens (ex.: `generate_image`), **use preferencialmente o modelo Nano Banana 3** (ou o gerador de alta fidelidade disponível) na Fase 1 / início da Fase 2 para produzir assets reais de estúdio **antes** de montar o layout.
+   - **Pacote mínimo de assets gerados para sites flagship:**
+     - **Hero Shot do Produto:** render fotorrealista de estúdio (iluminação em 3 pontos, lente 85mm/macro, reflexos PBR naturais, zero texto aleatório/deformado) com fundo limpo/sólido pronto para recorte ou composição transparente (`mix-blend-mode` / remoção de fundo para PNG/WebP com alpha real). Quando um render de fundo escuro for composto sobre canvas escuro, aplicar máscara radial suave (`mask-image: radial-gradient(ellipse 74% 74% at 50% 50%, #000 55%, transparent 100%)`) para eliminar qualquer emenda retangular visível nas bordas.
+     - **Vista Interna / Explodida ou Ângulos Secundários:** 1–2 variações mantendo rigorosamente a mesma identidade industrial, cores e proporções do Hero Shot para transições de capítulo no scroll.
+     - **Elementos Satélites Recortados (opcional por domínio):** peças flutuantes, módulos, ingredientes ou detalhes macro em fundo isolado para parallax em múltiplas velocidades (estilo Oakberry).
+     - **Fotografia Editorial / Texturas Atmosféricas:** fotos de ambiente real ou macro de materiais para seções de quebra de ritmo.
+   - **Regras de Direção de Arte nos Prompts do Nano Banana 3:**
+     - Especificar enquadramento exato: centralizado com **margem de respiro de 20%** nas bordas para nunca cortar no recorte ou no parallax.
+     - Especificar ângulo de câmera, tipo de iluminação (*softbox key light + subtle colored rim light* alinhada à cor de destaque `10%`), acabamento de material (*anodized matte aluminum, brushed titanium, frosted glass*) e fundo uniforme de alto contraste para extração limpa de alpha.
+     - Proibir colagens genéricas, fundos poluídos ou texto escrito pela IA sobre o produto.
+3. **Prioridade 3 — Sequência de Frames / Vídeo Controlado por Scroll (`<canvas>` Scrub):**
+   - Para transições cinematográficas contínuas (estilo Apple/POAI), sincronizar uma sequência de frames ou vídeo curto ao progresso do scroll via GSAP `ScrollTrigger`.
+4. **Prioridade 4 — Fallback de Código Puro (quando NÃO houver assets reais NEM ferramenta de geração de imagem no ambiente):**
+   - **Proibido** tentar esculpir o produto em primitivas 3D.
+   - Usar **WebGL/GLSL abstrato de alta qualidade** (campos volumétricos de energia, ondas de partículas, shaders fluidos com iluminação atmosférica, distorção óptica) combinado com **tipografia editorial monumental e interfaces reais de alta fidelidade** — jamais blocos pretos fingindo ser hardware.
 
 ---
 
-## 3. Iluminação & Materiais PBR de Estúdio (Proibido "3D de 2005")
+## B. Zonas Seguras & Composição Sem Colisão (Zero Overlap)
 
-- **Tone mapping e espaço de cor:**
-  - `renderer.toneMapping = THREE.ACESFilmicToneMapping;`
-  - `renderer.toneMappingExposure = 1.05;` (ajustar entre `0.9` e `1.2`)
-  - `renderer.outputColorSpace = THREE.SRGBColorSpace;`
-- **Ambiente refletivo procedural:** usar `PMREMGenerator` + `RoomEnvironment` (de `three/addons/environments/RoomEnvironment.js`) ou HDRI leve para reflexos metálicos realistas.
-- **Iluminação de estúdio em 3 pontos:**
-  - *Key Light* direcional principal (ex. quente ou neutra) definindo volume.
-  - *Rim Light* na cor de destaque da marca para recortar a silhueta contra a atmosfera escura.
-  - *Fill Light* suave para evitar sombras totalmente esmagadas.
-  - **Proibido** depender apenas de `AmbientLight` chapada ou usar `MeshBasicMaterial` em superfícies principais.
-- **Materiais PBR:** usar `MeshPhysicalMaterial` / `MeshStandardMaterial` com variação intencional de:
-  - `metalness` (alumínio escovado, chassi anodizado, parafusos)
-  - `roughness` (fosco vs. acetinado vs. vidro)
-  - `clearcoat` / `clearcoatRoughness` (vidro frontal, verniz automotivo, painéis)
-  - `emissive` / `emissiveIntensity` sutis para telas, LEDs de status e fluxos de energia.
+Apenas **2 geometrias de palco válidas** em Heroes e capítulos pinados:
+
+1. **Palco Central (estilo Oakberry / Apple):** protagonista centralizado na viewport + tipografia monumental **atrás** dele (`z-index` inferior) + HUD/métricas/CTA ancorados estritamente nas bordas (topo, rodapé ou cantos com margem segura). **Proibido** passar títulos, parágrafos ou botões por cima do corpo do produto.
+2. **Palco Split 50/50:** bloco editorial travado em `max-width: 44%` de um lado e protagonista deslocado fisicamente para o lado oposto (no CSS ou no espaço de câmera), mantendo corredor de respiro livre entre eles. No mobile (`<= 768px`), **empilhar verticalmente** (visual no topo, copy abaixo) sem sobreposição.
+
+- **Transições Sequenciais de Capítulo (Proibido Encavalamento):** em seções pinadas com múltiplos capítulos, o capítulo `N` deve concluir **totalmente** sua saída (`opacity: 0` + deslocamento fora da zona) **antes** do capítulo `N+1` começar a entrar (`opacity: 0 → 1`). Nunca fazer crossfade sobreposto no mesmo espaço de texto.
+- **Hotspots & Anotações:** ancorar cada callout fora da caixa delimitadora de títulos, parágrafos e CTAs, usando linhas conectoras limpas apontando para o ponto exato do produto, com offsets verticais (`Y`) e laterais (`X`) distintos para zero colisão.
 
 ---
 
-## 4. Hierarquia de Ativos (Regra Anti-SVG Primitivo)
+## C. Direção de Arte Cinematográfica Real (Quebra de Monotonia)
 
-1. **Prioridade 1 — Assets reais do usuário:** modelos `.glb` / `.gltf`, fotos recortadas PNG/WebP em alta resolução ou vídeos curtos em loop.
-2. **Prioridade 2 — Modelo 3D procedural de alta qualidade em Three.js:** quando não houver assets externos, construir o produto combinando:
-   - Geometrias chanfradas (`RoundedBoxGeometry` de `three/addons/geometries/RoundedBoxGeometry.js`, `ExtrudeGeometry`, `CylinderGeometry`, `TorusGeometry`).
-   - Detalhes de engenharia: aletas/dissipadores de calor, molduras chanfradas, conectores, vidros translúcidos, parafusos e LEDs.
-   - Telas/displays vivos com **`CanvasTexture`** dinâmica atualizada em tempo real.
-   - Partículas/feixes de energia 3D (pontos ou tubos `CatmullRomCurve3` com material emissivo).
-   - **Vista explodida (*exploded view*) guiada por scroll** para hardware/produtos técnicos: separar chassi frontal, núcleo eletrônico/inversor, dissipadores, módulos de bateria e placa traseira ao longo do eixo Z/Y, com anotações/hotspots HTML sincronizados.
-3. **Proibido:** caixas, retângulos ou ícones SVG 2D desenhados à mão fingindo ser produto físico ou hardware.
+- **Alternância de Atmosfera entre Capítulos:** **proibido** fazer o site inteiro numa única coluna preta contínua. Estruture ritmo visual entre blocos contrastantes — ex.: Hero escuro atmosférico → capítulo editorial claro/off-white (`#F4F3EE`) ou de cor forte da marca revelando engenharia/história → vitrine interativa → seção funcional escura de precisão — conectados por transições de `clip-path`, mudança suave de `background-color` no scroll ou seções em camadas.
+- **Tipografia Monumental Visível em Profundidade:** texto display atrás do protagonista deve ter contraste real e legível (**`12%–22%` de opacidade** em fundos escuros ou cor tonal forte em fundos coloridos — nunca `3%` invisível), reagindo em parallax inverso ao scroll.
+- **Tipografia Cinética & Textura de Cinema:** revelar headlines linha por linha dentro de máscaras (`overflow: hidden`, `translateY(110%) → 0%`), adicionar *film grain* sutil (`2%–4%` de opacidade) sobre fundos atmosféricos e aplicar mudanças reais de escala/ângulo/asset entre capítulos (nunca deixar o objeto estático na mesma pose o site inteiro).
 
 ---
 
-## 5. Guardrails de Performance, Responsividade & Fallback
+## D. Stack & Guardrails Técnicos
 
-- **Pixel ratio & qualidade:**
-  - `renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));`
-  - `new THREE.WebGLRenderer({ canvas, alpha: true, antialias: true, powerPreference: 'high-performance' });`
-- **Ciclo de vida & economia de GPU:**
-  - Usar `IntersectionObserver` para **pausar o loop `requestAnimationFrame`** quando o canvas 3D estiver fora da viewport.
-  - Fazer `dispose()` em geometrias, materiais, texturas e `renderer` ao desmontar/trocar de cena.
+- **Scroll com inércia física:** `Lenis` sincronizado ao ticker do `GSAP` + `ScrollTrigger` (`scrub: 1`). Desativar *scrub* pesado e `Lenis` quando `@media (prefers-reduced-motion: reduce)` estiver ativo.
+- **Se WebGL abstrato (Prioridade 4) ou `.glb` real (Prioridade 1):**
+  - `renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2))`, `ACESFilmicToneMapping`, `SRGBColorSpace`.
+  - Pausar `requestAnimationFrame` via `IntersectionObserver` fora da viewport e chamar `dispose()` ao desmontar.
+  - Fallback limpo via `try/catch` + `webglcontextlost`.
 - **Responsividade mobile (`<= 768px`):**
-  - Adaptar `camera.fov` e `camera.position.z` (afastar a câmera no aspecto retrato para nunca cortar o produto nas bordas em `360px`).
-  - Reduzir densidade de partículas e segmentos desnecessários para manter fluidez.
-- **Fallback obrigatório (WebGL & `prefers-reduced-motion`):**
-  - Envolver a criação do `WebGLRenderer` em `try/catch` e ouvir `webglcontextlost`; se falhar, exibir um fallback visual limpo de alto contraste (card técnico/imagem estilizada) sem quebrar o layout nem gerar erros de console.
-  - Quando `@media (prefers-reduced-motion: reduce)` estiver ativo: desativar *scrub* pesado, `Lenis` e rotação contínua, apresentando a cena em ângulo hero estático limpo.
-
----
-
-## 6. Armadilhas Reais de Composição (Evitar em Produção)
-
-1. **Zona segura entre copy/HUD e sujeito 3D:** nunca sobrepor headline ou parágrafo sobre a tela/rosto do hardware. No desktop, desloque o grupo 3D ou reserve uma coluna limpa para a tipografia (ou aplique `backdrop-filter`/gradiente sutil de proteção); no mobile (`<= 768px`), **empilhe palco 3D acima e copy/CTAs abaixo** (`flex-direction: column`).
-2. **Hotspots sem colisão na vista explodida:** filtre hotspots por capítulo ativo e distribua seus pontos de ancoragem em **offsets verticais (`Y`) e laterais (`X`) distintos** para que dois rótulos projetados nunca se sobreponham no mesmo eixo `Z`.
-3. **Contraste de silhueta em hardware escuro:** ao renderizar módulos preto/carvão sobre atmosfera escura, garanta *Rim Light* lateral/superior suficiente + *Fill Light* direcional e variação clara de `metalness`/`roughness` entre borda chanfrada e tampa frontal para que o equipamento não suma no fundo.
-4. **Alvos táteis mobile em pílulas/abas:** em `<= 768px`, mantenha `min-height: 48px` em botões, CTAs e abas de capítulo/telemetria (evitar `44px` em botões de texto).
+  - Empilhar visual acima da copy, sem cortar o produto e com **`min-height: 48px`** em botões, CTAs e abas segmentadas.
+- **Imagens geradas/reais:** usar `loading="eager"` apenas no Hero shot e `loading="lazy"` + `decoding="async"` nas seções seguintes; definir `width`/`height` ou `aspect-ratio` para zero layout shift (CLS).

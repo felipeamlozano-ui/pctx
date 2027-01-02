@@ -134,7 +134,8 @@ fn layer1_and_layer2_load_lazily_and_selectively_via_mcp() {
     );
     let cin_text = extract_text(&cin_res);
     assert!(cin_text.contains("ACESFilmicToneMapping"));
-    assert!(cin_text.contains("RoomEnvironment"));
+    assert!(cin_text.contains("Nano Banana 3"));
+    assert!(cin_text.contains("Split 50/50"));
     assert!(cin_text.contains("Lenis"));
     assert!(cin_text.contains("IntersectionObserver"));
     assert!(!cin_text.contains("Squash & Stretch"));

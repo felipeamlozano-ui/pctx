@@ -39,12 +39,11 @@ Verificação obrigatória antes de finalizar e entregar qualquer interface:
 - [ ] Proporção de cor **60 / 30 / 10** respeitada (destaque reservado ao CTA e estados ativos críticos).
 - [ ] Raios concêntricos aplicados (`R_externo = R_interno + padding`).
 
-## 6. Verificação Tier 2 / Tier 3 (Cinematográfico & 3D)
+## 6. Verificação Tier 2 / Tier 3 & QA Visual
 
-- [ ] Palco em **4 camadas** presente (atmosfera + tipografia monumental atrás + sujeito 3D/parallax na frente + HUD flutuante).
-- [ ] **Zero SVG primitivo** fingindo ser produto físico ou hardware (assets reais `.glb`/fotos ou modelo 3D procedural em `Three.js`).
-- [ ] Iluminação PBR de estúdio (`ACESFilmicToneMapping`, `SRGBColorSpace`, `PMREMGenerator`/`RoomEnvironment` + Key/Rim/Fill — sem `MeshBasicMaterial` chapado).
-- [ ] `renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2))` configurado.
-- [ ] `IntersectionObserver` pausando o loop `requestAnimationFrame` fora da viewport e `dispose()` ao desmontar.
-- [ ] Adaptação mobile (`<= 768px`) ajustando FOV / distância da câmera para não cortar o modelo 3D.
-- [ ] Fallback limpo para falha de contexto WebGL e respeito a `@media (prefers-reduced-motion: reduce)`.
+- [ ] **Zero Fake-3D Procedural:** ausência total de `BoxGeometry`/`CylinderGeometry`/`SphereGeometry` ou SVG primitivo simulando produto físico (uso de assets reais, renders gerados via Nano Banana 3/gerador de imagem, vídeo scrub ou WebGL abstrato coerente).
+- [ ] **Zero Colisão (Bounding Box Audit):** em `0%`, `25%`, `50%`, `75%` e `100%` do scroll (desktop e mobile), nenhum título, parágrafo, CTA ou card sobrepõe o protagonista, outro capítulo ou hotspots. Definir `scroll-margin-top` em todas as âncoras de seção para que headers fixos/sticky nunca cortem headlines ao navegar, e garantir `min-height: 48px` também em toggles secundários, abas e steppers no mobile.
+- [ ] **Zero Extrapolação Numérica:** amostrar todos os `count-up` durante e após a animação garantindo valores sempre dentro de `[0, target]` (`startTime` inicializado dentro do `rAF` + `clamp(0, 1)`).
+- [ ] **Ritmo Visual Real:** alternância real de atmosfera/contraste entre capítulos (não uma coluna preta uniforme) e tipografia monumental de fundo visível (`12%–22%` de opacidade em fundos escuros).
+- [ ] **Guardrails de Performance & Fallback:** `pixelRatio <= 2`, pausa de RAF via `IntersectionObserver`, `dispose()` ao desmontar, fallback de WebGL e respeito a `@media (prefers-reduced-motion: reduce)`.
+- [ ] **Mobile (`360px`):** visual empilhado acima da copy, sem corte do produto e `min-height: 48px` em botões e abas segmentadas.
