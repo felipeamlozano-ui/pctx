@@ -51,15 +51,18 @@ struct AppState {
     session_token: String,
     paused: Arc<AtomicBool>,
     transcript_tail_cache: TranscriptTailCache,
+    studio_jobs: pctx_studio::jobs::StudioJobQueue,
 }
 
 fn new_app_state(workspace: PathBuf, rules_dir: PathBuf, session_token: String) -> Arc<AppState> {
+    let (studio_tx, _rx) = tokio::sync::broadcast::channel(128);
     Arc::new(AppState {
         workspace: Arc::new(RwLock::new(workspace)),
         rules_dir,
         session_token,
         paused: Arc::new(AtomicBool::new(false)),
         transcript_tail_cache: Arc::new(Mutex::new(HashMap::new())),
+        studio_jobs: pctx_studio::jobs::StudioJobQueue::new(studio_tx),
     })
 }
 
@@ -253,6 +256,12 @@ fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/sidecar/models", get(get_sidecar_models))
         .route("/api/sidecar/probe", get(get_sidecar_probe))
         .route("/api/sidecar/unload", post(post_sidecar_unload))
+        .route("/api/studio/doctor", get(get_studio_doctor))
+        .route(
+            "/api/studio/jobs",
+            get(get_studio_jobs).post(post_studio_job),
+        )
+        .route("/api/studio/jobs/{id}", get(get_studio_job_by_id))
         .route("/ws/telemetry", get(ws_telemetry))
         .route("/api/handoff", post(post_handoff))
         .route("/api/run", post(post_run))
@@ -1230,6 +1239,54 @@ async fn post_sidecar_unload(Json(req): Json<UnloadSidecarRequest>) -> Json<serd
     }))
 }
 
+async fn get_studio_doctor() -> Json<serde_json::Value> {
+    let report = tokio::task::spawn_blocking(pctx_studio::doctor::probe_studio)
+        .await
+        .unwrap_or_else(|_| pctx_studio::doctor::probe_studio());
+    Json(serde_json::to_value(report).unwrap_or_else(|_| serde_json::json!({ "ok": false })))
+}
+
+async fn get_studio_jobs(State(st): State<Arc<AppState>>) -> Json<serde_json::Value> {
+    let jobs = st.studio_jobs.list();
+    Json(serde_json::json!({ "jobs": jobs }))
+}
+
+async fn get_studio_job_by_id(
+    State(st): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    match st.studio_jobs.get(&id) {
+        Some(job) => (StatusCode::OK, Json(serde_json::to_value(job).unwrap())).into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "ok": false, "error": format!("job not found: {id}") })),
+        )
+            .into_response(),
+    }
+}
+
+async fn post_studio_job(
+    State(st): State<Arc<AppState>>,
+    Json(req): Json<pctx_studio::jobs::StudioJobRequest>,
+) -> Response {
+    match st.studio_jobs.enqueue(req) {
+        Ok(rec) => (
+            StatusCode::ACCEPTED,
+            Json(serde_json::json!({
+                "job_id": rec.job_id,
+                "status": rec.status,
+                "kind": rec.kind,
+            })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
 async fn ws_telemetry(
     ws_upgrade: WebSocketUpgrade,
     State(st): State<Arc<AppState>>,
@@ -1249,27 +1306,47 @@ async fn handle_ws_telemetry(mut socket: WebSocket, st: Arc<AppState>, ws_path: 
         return;
     }
 
-    while let Some(Ok(msg)) = socket.recv().await {
-        match msg {
-            Message::Text(txt) => {
-                if txt.contains("refresh") {
-                    let payload = build_telemetry_payload(&st, &ws_path);
-                    if socket
-                        .send(Message::Text(payload.to_string().into()))
-                        .await
-                        .is_err()
-                    {
-                        break;
+    let mut studio_rx = st.studio_jobs.subscribe();
+
+    loop {
+        tokio::select! {
+            ev = studio_rx.recv() => {
+                match ev {
+                    Ok(payload) => {
+                        if socket.send(Message::Text(payload.to_string().into())).await.is_err() {
+                            break;
+                        }
                     }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }
             }
-            Message::Ping(bytes) => {
-                if socket.send(Message::Pong(bytes)).await.is_err() {
+            incoming = socket.recv() => {
+                let Some(Ok(msg)) = incoming else {
                     break;
+                };
+                match msg {
+                    Message::Text(txt) => {
+                        if txt.contains("refresh") {
+                            let payload = build_telemetry_payload(&st, &ws_path);
+                            if socket
+                                .send(Message::Text(payload.to_string().into()))
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    }
+                    Message::Ping(bytes) => {
+                        if socket.send(Message::Pong(bytes)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Message::Close(_) => break,
+                    _ => {}
                 }
             }
-            Message::Close(_) => break,
-            _ => {}
         }
     }
 }
@@ -2847,6 +2924,108 @@ mod tests {
             let mode = fs::metadata(&tok_path).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600);
         }
+
+        server.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn studio_routes_return_202_and_enforce_csrf() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("pctx_studio_daemon_{nanos}"));
+        fs::create_dir_all(&dir).unwrap();
+        let rules_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../rules");
+        let token = "tok-studio-test";
+        let state = new_app_state(dir.clone(), rules_dir, token.to_string());
+        let mut ws_rx = state.studio_jobs.subscribe();
+        let app = build_router(state);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        async fn send_http(addr: std::net::SocketAddr, req: &str) -> String {
+            let mut stream = TcpStream::connect(addr).await.unwrap();
+            stream.write_all(req.as_bytes()).await.unwrap();
+            let mut resp = String::new();
+            stream.read_to_string(&mut resp).await.unwrap();
+            resp
+        }
+
+        // GET /api/studio/doctor
+        let doc = send_http(
+            addr,
+            "GET /api/studio/doctor HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(status_code(&doc), 200, "doc={doc:?}");
+        assert!(http_body(&doc).contains("\"tier\""));
+
+        // POST /api/studio/jobs without token -> 403
+        let bad_body = r#"{"kind":"cutout","input":"a.png","output":"b.png"}"#;
+        let r403 = raw_http(
+            addr,
+            &format!(
+                "POST /api/studio/jobs HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{bad_body}",
+                bad_body.len()
+            ),
+        )
+        .await;
+        assert_eq!(status_code(&r403), 403);
+
+        // POST /api/studio/jobs with token -> 202 Accepted
+        let input_png = dir.join("in.png");
+        let output_png = dir.join("out.png");
+        let png_bytes = [137u8, 80, 78, 71, 13, 10, 26, 10];
+        let _ = fs::write(&input_png, png_bytes);
+        let body = serde_json::json!({
+            "kind": "cutout",
+            "input": input_png.to_string_lossy(),
+            "output": output_png.to_string_lossy(),
+        })
+        .to_string();
+        let r202 = raw_http(
+            addr,
+            &format!(
+                "POST /api/studio/jobs HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Pctx-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            ),
+        )
+        .await;
+        assert_eq!(status_code(&r202), 202);
+        let parsed: serde_json::Value = serde_json::from_str(http_body(&r202)).unwrap();
+        let job_id = parsed["job_id"].as_str().unwrap().to_string();
+
+        // Broadcast channel receives studio_job event.
+        let ev = tokio::time::timeout(std::time::Duration::from_secs(2), ws_rx.recv())
+            .await
+            .expect("broadcast timeout")
+            .expect("broadcast event");
+        assert_eq!(ev["type"], "studio_job");
+        assert_eq!(ev["job_id"], job_id);
+
+        // GET /api/studio/jobs and /api/studio/jobs/{id}
+        let r_list = raw_http(
+            addr,
+            "GET /api/studio/jobs HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(status_code(&r_list), 200);
+        assert!(http_body(&r_list).contains(&job_id));
+
+        let r_one = raw_http(
+            addr,
+            &format!(
+                "GET /api/studio/jobs/{job_id} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        assert_eq!(status_code(&r_one), 200);
 
         server.abort();
         let _ = fs::remove_dir_all(&dir);

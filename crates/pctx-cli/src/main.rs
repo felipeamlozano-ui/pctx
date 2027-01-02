@@ -173,6 +173,53 @@ enum Command {
         #[command(subcommand)]
         sub: SkillCommand,
     },
+    Studio {
+        #[command(subcommand)]
+        sub: StudioCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum StudioCommand {
+    Doctor {
+        #[arg(long)]
+        json: bool,
+    },
+    Setup {
+        #[arg(long, default_value = "auto")]
+        tier: String,
+    },
+    Init {
+        dir: PathBuf,
+        #[arg(long, default_value = "flagship")]
+        preset: String,
+    },
+    Cutout {
+        input: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long, default_value_t = 10.0)]
+        padding: f32,
+    },
+    Depth {
+        input: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    SliceVideo {
+        input: PathBuf,
+        #[arg(long = "out-dir")]
+        out_dir: PathBuf,
+        #[arg(long, default_value_t = 90)]
+        frames: usize,
+        #[arg(long, default_value_t = 82)]
+        quality: u8,
+    },
+    Optimize {
+        input: PathBuf,
+        #[arg(long = "out-dir")]
+        out_dir: PathBuf,
+    },
 }
 
 #[derive(Subcommand)]
@@ -751,6 +798,151 @@ fn main() {
                 }
             }
         }
+        Command::Studio { sub } => match sub {
+            StudioCommand::Doctor { json } => {
+                let report = pctx_studio::doctor::probe_studio();
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&report).expect("json"));
+                } else {
+                    println!("tier         : {:?}", report.tier);
+                    println!("sidecar      : {}", report.sidecar_profile);
+                    println!(
+                        "python       : {} ({})",
+                        if report.python.available {
+                            "ok"
+                        } else {
+                            "missing"
+                        },
+                        report.python.version.as_deref().unwrap_or("-")
+                    );
+                    println!(
+                        "venv         : {} ({})",
+                        if report.venv_ready {
+                            "ready"
+                        } else {
+                            "not created"
+                        },
+                        report.venv_dir
+                    );
+                    println!(
+                        "ffmpeg       : {}",
+                        if report.ffmpeg.available {
+                            report.ffmpeg.version.as_deref().unwrap_or("ok")
+                        } else {
+                            "missing"
+                        }
+                    );
+                    println!(
+                        "blender      : {}",
+                        if report.blender.available {
+                            "ok"
+                        } else {
+                            "missing"
+                        }
+                    );
+                    println!(
+                        "comfyui      : {} ({})",
+                        if report.comfyui_online {
+                            "online"
+                        } else {
+                            "offline"
+                        },
+                        report.comfyui_url
+                    );
+                    println!("capabilities : {}", report.capabilities.join(", "));
+                    for rec in &report.recommendations {
+                        println!("tip          : {rec}");
+                    }
+                }
+            }
+            StudioCommand::Setup { tier } => {
+                match pctx_studio::worker::setup_studio_venv(&tier, |pct, stage| {
+                    eprintln!("[studio setup {pct:>3}%] {stage}");
+                }) {
+                    Ok(outs) => println!("{}", serde_json::to_string_pretty(&outs).expect("json")),
+                    Err(e) => {
+                        eprintln!("pctx studio setup error: {e}");
+                        std::process::exit(1);
+                    }
+                }
+            }
+            StudioCommand::Init { dir, preset } => {
+                match pctx_studio::rigs::scaffold_project(&dir, &preset) {
+                    Ok(files) => {
+                        println!(
+                            "initialized pctx studio project ({preset}) in {}:",
+                            dir.display()
+                        );
+                        for f in files {
+                            println!("  + {f}");
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("pctx studio init error: {e}");
+                        std::process::exit(1);
+                    }
+                }
+            }
+            StudioCommand::Cutout {
+                input,
+                out,
+                padding,
+            } => {
+                match pctx_studio::pipeline::cutout(&input, &out, padding, |pct, stage| {
+                    eprintln!("[studio cutout {pct:>3}%] {stage}");
+                }) {
+                    Ok(outs) => println!("{}", serde_json::to_string_pretty(&outs).expect("json")),
+                    Err(e) => {
+                        eprintln!("pctx studio cutout error: {e}");
+                        std::process::exit(1);
+                    }
+                }
+            }
+            StudioCommand::Depth { input, out } => {
+                match pctx_studio::pipeline::depth(&input, &out, |pct, stage| {
+                    eprintln!("[studio depth {pct:>3}%] {stage}");
+                }) {
+                    Ok(outs) => println!("{}", serde_json::to_string_pretty(&outs).expect("json")),
+                    Err(e) => {
+                        eprintln!("pctx studio depth error: {e}");
+                        std::process::exit(1);
+                    }
+                }
+            }
+            StudioCommand::SliceVideo {
+                input,
+                out_dir,
+                frames,
+                quality,
+            } => {
+                match pctx_studio::pipeline::slice_video(
+                    &input,
+                    &out_dir,
+                    frames,
+                    quality,
+                    |pct, stage| {
+                        eprintln!("[studio slice-video {pct:>3}%] {stage}");
+                    },
+                ) {
+                    Ok(outs) => println!("{}", serde_json::to_string_pretty(&outs).expect("json")),
+                    Err(e) => {
+                        eprintln!("pctx studio slice-video error: {e}");
+                        std::process::exit(1);
+                    }
+                }
+            }
+            StudioCommand::Optimize { input, out_dir } => {
+                match pctx_studio::pipeline::optimize(&input, &out_dir, |pct, stage| {
+                    eprintln!("[studio optimize {pct:>3}%] {stage}");
+                }) {
+                    Ok(outs) => println!("{}", serde_json::to_string_pretty(&outs).expect("json")),
+                    Err(e) => {
+                        eprintln!("pctx studio optimize error: {e}");
+                        std::process::exit(1);
+                    }
+                }
+            }
+        },
         Command::Skill { sub } => match sub {
             SkillCommand::List => {
                 println!("{}", pctx_core::skills::format_builtin_skill_index());

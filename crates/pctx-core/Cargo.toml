@@ -15,6 +15,7 @@ goblin.workspace = true
 ignore.workspace = true
 pctx-browser = { path = "../pctx-browser" }
 pctx-sidecar = { path = "../pctx-sidecar" }
+pctx-studio = { path = "../pctx-studio" }
 petgraph.workspace = true
 pulldown-cmark.workspace = true
 rayon.workspace = true
