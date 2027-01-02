@@ -276,6 +276,48 @@ pub fn recall_vault(
     Ok(hits)
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct SkillListItem {
+    pub id: String,
+    pub description: String,
+    pub triggers: String,
+    pub doc_path: String,
+    pub source: &'static str,
+}
+
+/// List skills indexed in the Obsidian Vault (`skills_fts`), sorted by `skill_id`.
+pub fn skill_list(conn: &Connection) -> Result<Vec<SkillListItem>> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT skill_id, title, summary, triggers, doc_path
+             FROM skills_fts
+             ORDER BY LOWER(skill_id) ASC",
+        )
+        .map_err(|e| PctxError::Config(format!("prepare skill_list: {e}")))?;
+    let rows = stmt
+        .query_map([], |row| {
+            let id: String = row.get(0)?;
+            let title: String = row.get(1)?;
+            let summary: String = row.get(2)?;
+            let triggers: String = row.get(3)?;
+            let doc_path: String = row.get(4)?;
+            let description = if summary.trim().is_empty() {
+                title
+            } else {
+                summary
+            };
+            Ok(SkillListItem {
+                id,
+                description,
+                triggers,
+                doc_path,
+                source: "vault",
+            })
+        })
+        .map_err(|e| PctxError::Config(format!("query skill_list: {e}")))?;
+    Ok(rows.flatten().collect())
+}
+
 pub fn skill_match(
     conn: &Connection,
     vault_dir: &Path,

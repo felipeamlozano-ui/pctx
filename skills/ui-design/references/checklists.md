@@ -13,7 +13,7 @@ Verificação obrigatória antes de finalizar e entregar qualquer interface:
 
 ## 2. Mobile & Touch
 
-- [ ] Alvos de toque mínimos de **`44x44px`** (`48px` de altura em botões interativos).
+- [ ] Altura mínima de **`48px`** em botões interativos e abas/pílulas segmentadas no mobile (`44x44px` mínimo apenas para botões compactos só de ícone).
 - [ ] Mínimo de **`8px`** de gap entre botões/alvos adjacentes.
 - [ ] Layout testado em **`360px`** de largura sem overflow horizontal.
 - [ ] Padding consistente nos cards (`16px` mobile; `20px–24px` desktop) e 1 única margem lateral.

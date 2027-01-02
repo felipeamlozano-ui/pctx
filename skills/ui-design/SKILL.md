@@ -41,11 +41,11 @@ Todo código gerado deve:
 2. **Proximidade:** `8px` entre elementos do mesmo grupo; `24px` entre grupos distintos.
 3. **Alinhamento:** `1` única margem lateral horizontal consistente por tela.
 4. **Cards:** padding igual nos 4 lados (`16px` no mobile; `20px–24px` no desktop).
-5. **Espaço para polegar (mobile):** altura mínima de `48px` em botões interativos com no mínimo `8px` de gap entre botões adjacentes.
+5. **Espaço para polegar (mobile):** altura mínima de `48px` em botões interativos e abas/pílulas segmentadas no mobile (exceção: ícones compactos isolados com mínimo de `44x44px`), com no mínimo `8px` de gap entre alvos adjacentes.
 
 ### Tipografia Disciplinada
 
-- Máximo de **4 tamanhos de fonte** por tela:
+- Máximo de **4 tamanhos de fonte** por tela (inclusive rótulos de gráficos/diagramas em SVG inline — reuse sempre o token de micro-rótulo em vez de `9px`/`10px`/`11px`/`13px` soltos):
   1. Display / KPI
   2. Título de Seção
   3. Corpo

@@ -444,6 +444,10 @@ pub fn dispatch_tool(name: &str, args: &Value, default_ws: &Path, rules_dir: &Pa
             let full = args.get("full").and_then(Value::as_bool).unwrap_or(false);
             let builtin_hits = crate::skills::match_builtin_skills(prompt);
             let ws_res = require_valid_workspace(args);
+            let builtin_ids: std::collections::HashSet<String> = builtin_hits
+                .iter()
+                .map(|b| b.id.to_ascii_lowercase())
+                .collect();
             let vault_hits = match ws_res {
                 Ok(ref ws) => {
                     let vdir = resolve_vault_dir(None);
@@ -461,6 +465,11 @@ pub fn dispatch_tool(name: &str, args: &Value, default_ws: &Path, rules_dir: &Pa
                             )
                         })
                         .ok()
+                        .map(|hits| {
+                            hits.into_iter()
+                                .filter(|h| !builtin_ids.contains(&h.skill_id.to_ascii_lowercase()))
+                                .collect::<Vec<_>>()
+                        })
                 }
                 Err(_) => None,
             };
@@ -1615,10 +1624,46 @@ pub fn dispatch_tool(name: &str, args: &Value, default_ws: &Path, rules_dir: &Pa
         "pctx_skill" => {
             let action = args.get("action").and_then(Value::as_str).unwrap_or("");
             match action {
-                "list" => text_result(
-                    &serde_json::to_string_pretty(&crate::skills::builtin_skill_metadata())
-                        .unwrap_or_default(),
-                ),
+                "list" => {
+                    let builtins = crate::skills::builtin_skill_metadata();
+                    let builtin_ids: std::collections::HashSet<String> =
+                        builtins.iter().map(|b| b.id.to_ascii_lowercase()).collect();
+                    let mut items: Vec<Value> = builtins
+                        .into_iter()
+                        .map(|b| {
+                            json!({
+                                "id": b.id,
+                                "description": b.description,
+                                "triggers": b.triggers,
+                                "references": b.references,
+                                "source": "builtin",
+                                "load_cli": b.load_cli,
+                                "load_mcp": b.load_mcp
+                            })
+                        })
+                        .collect();
+                    if let Ok(ws) = require_valid_workspace(args) {
+                        if let Ok(store) = BrainStore::open_readonly(&ws) {
+                            if let Ok(vskills) = crate::vault::ops::skill_list(store.conn()) {
+                                let mut seen = builtin_ids;
+                                for vs in vskills {
+                                    let key = vs.id.to_ascii_lowercase();
+                                    if seen.insert(key) {
+                                        items.push(json!({
+                                            "id": vs.id,
+                                            "description": vs.description,
+                                            "triggers": vs.triggers,
+                                            "doc_path": vs.doc_path,
+                                            "source": vs.source,
+                                            "load_mcp": format!(r#"pctx_skill(action="get", id="{}", workspace="...")"#, vs.id)
+                                        }));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    text_result(&serde_json::to_string_pretty(&items).unwrap_or_default())
+                }
                 "match" => dispatch_tool("pctx_skill_match", args, default_ws, rules_dir),
                 "get" => dispatch_tool("pctx_skill_get", args, default_ws, rules_dir),
                 _ => text_result(&format!("error: unknown pctx_skill action '{action}'")),
