@@ -1,0 +1,5 @@
+pillow>=10.0
+numpy>=1.24
+transformers>=4.40
+timm>=1.0
+safetensors>=0.4

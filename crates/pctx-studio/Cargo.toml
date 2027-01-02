@@ -1,0 +1,18 @@
+[package]
+name = "pctx-studio"
+version.workspace = true
+edition.workspace = true
+description = "Local cinematic production engine for pctx Studio (schema, hardware doctor, Python worker IPC, Asset Lab, cinematic rigs, async job queue)"
+
+[lib]
+name = "pctx_studio"
+path = "src/lib.rs"
+
+[dependencies]
+image.workspace = true
+pctx-sidecar = { path = "../pctx-sidecar" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "process", "macros"] }
+tracing.workspace = true
