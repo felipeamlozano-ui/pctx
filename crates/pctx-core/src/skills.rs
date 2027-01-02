@@ -53,6 +53,12 @@ const UI_DESIGN_REFS: &[SkillRef] = &[
         content: include_str!("../../../skills/ui-design/references/motion-and-scroll.md"),
     },
     SkillRef {
+        name: "cinematic-3d",
+        path: "references/cinematic-3d.md",
+        summary: "4-layer stage, Lenis + GSAP ScrollTrigger + Three.js, studio PBR lighting, exploded view, and WebGL/mobile fallbacks.",
+        content: include_str!("../../../skills/ui-design/references/cinematic-3d.md"),
+    },
+    SkillRef {
         name: "checklists",
         path: "references/checklists.md",
         summary: "WCAG AA contrast, mobile/touch, accessibility, prefers-reduced-motion, and stress-test checklists.",
@@ -177,11 +183,12 @@ mod tests {
     fn registry_exposes_ui_design_and_all_four_references() {
         let skill = find_builtin_skill("ui-design").expect("ui-design skill must exist");
         assert!(skill.skill_md.contains("Zero AI Slop"));
-        assert_eq!(skill.references.len(), 4);
+        assert_eq!(skill.references.len(), 5);
         for name in [
             "foundations",
             "archetypes",
             "motion-and-scroll",
+            "cinematic-3d",
             "checklists",
         ] {
             assert!(

@@ -38,3 +38,13 @@ Verificação obrigatória antes de finalizar e entregar qualquer interface:
 - [ ] Máximo de **4 tamanhos de fonte** por tela.
 - [ ] Proporção de cor **60 / 30 / 10** respeitada (destaque reservado ao CTA e estados ativos críticos).
 - [ ] Raios concêntricos aplicados (`R_externo = R_interno + padding`).
+
+## 6. Verificação Tier 2 / Tier 3 (Cinematográfico & 3D)
+
+- [ ] Palco em **4 camadas** presente (atmosfera + tipografia monumental atrás + sujeito 3D/parallax na frente + HUD flutuante).
+- [ ] **Zero SVG primitivo** fingindo ser produto físico ou hardware (assets reais `.glb`/fotos ou modelo 3D procedural em `Three.js`).
+- [ ] Iluminação PBR de estúdio (`ACESFilmicToneMapping`, `SRGBColorSpace`, `PMREMGenerator`/`RoomEnvironment` + Key/Rim/Fill — sem `MeshBasicMaterial` chapado).
+- [ ] `renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2))` configurado.
+- [ ] `IntersectionObserver` pausando o loop `requestAnimationFrame` fora da viewport e `dispose()` ao desmontar.
+- [ ] Adaptação mobile (`<= 768px`) ajustando FOV / distância da câmera para não cortar o modelo 3D.
+- [ ] Fallback limpo para falha de contexto WebGL e respeito a `@media (prefers-reduced-motion: reduce)`.

@@ -53,5 +53,5 @@ Configured globally or per-workspace (`.pctx/policy.toml`):
 ## On-Demand Skills (Lazy-Loaded)
 
 - `ui-design` — Activate only for UI, visual design, front-end, landing pages, dashboards, mobile apps, design systems, or animations.
-- Load: `pctx skill get ui-design` (or `pctx_skill(action="get", id="ui-design")`); selective refs via `--ref foundations|archetypes|motion-and-scroll|checklists`.
+- Load: `pctx skill get ui-design` (or `pctx_skill(action="get", id="ui-design")`); selective refs via `--ref foundations|archetypes|motion-and-scroll|cinematic-3d|checklists`.
 

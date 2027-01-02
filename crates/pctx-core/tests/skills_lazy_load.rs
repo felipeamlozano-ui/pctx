@@ -36,6 +36,10 @@ fn layer0_core_skill_contains_only_minimal_pointer_without_design_leak() {
         "tabular-nums",
         "prefers-reduced-motion",
         "4.5:1",
+        "ACESFilmicToneMapping",
+        "RoomEnvironment",
+        "RoundedBoxGeometry",
+        "ScrollTrigger",
     ] {
         assert!(
             !core_skill.contains(forbidden),
@@ -122,6 +126,19 @@ fn layer1_and_layer2_load_lazily_and_selectively_via_mcp() {
     assert!(motion_text.contains("clip-path: inset("));
     assert!(!motion_text.contains("Dark-First Precision"));
 
+    let cin_res = dispatch_tool(
+        "pctx_skill",
+        &json!({ "action": "get", "id": "ui-design", "ref": "cinematic-3d" }),
+        &ws,
+        &rules,
+    );
+    let cin_text = extract_text(&cin_res);
+    assert!(cin_text.contains("ACESFilmicToneMapping"));
+    assert!(cin_text.contains("RoomEnvironment"));
+    assert!(cin_text.contains("Lenis"));
+    assert!(cin_text.contains("IntersectionObserver"));
+    assert!(!cin_text.contains("Squash & Stretch"));
+
     // Invalid reference returns clean error.
     let bad_res = dispatch_tool(
         "pctx_skill",
@@ -138,11 +155,12 @@ fn v4_mcp_schema_stays_eight_tools_and_all_refs_are_embedded() {
     assert_eq!(v4.as_array().expect("v4 array").len(), 8);
 
     let skill = find_builtin_skill("ui-design").expect("ui-design");
-    assert_eq!(skill.references.len(), 4);
+    assert_eq!(skill.references.len(), 5);
     for ref_name in [
         "foundations",
         "archetypes",
         "motion-and-scroll",
+        "cinematic-3d",
         "checklists",
     ] {
         let r = find_builtin_reference("ui-design", ref_name).expect("ref");

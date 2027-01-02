@@ -138,7 +138,7 @@ O `pctx` mantém skills especializadas em **3 camadas** para não inflar o conte
 pctx skill list                                      # índice compacto (Camada 0)
 pctx skill get ui-design                             # SKILL.md completo (Camada 1)
 pctx skill get ui-design --ref archetypes            # apenas 1 referência (Camada 2)
-pctx skill get ui-design --ref motion-and-scroll     # foundations | archetypes | motion-and-scroll | checklists
+pctx skill get ui-design --ref cinematic-3d          # foundations | archetypes | motion-and-scroll | cinematic-3d | checklists
 ```
 
 Skill embutida disponível: **`ui-design`** (ativada somente para tarefas de UI, design visual, front-end, landing pages, dashboards, apps mobile, design systems ou animações).
