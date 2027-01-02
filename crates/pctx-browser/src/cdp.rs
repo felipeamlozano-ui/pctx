@@ -215,6 +215,26 @@ pub trait CdpTransport {
     fn current_title(&self) -> Option<String> {
         None
     }
+
+    fn set_viewport(&mut self, _width: u32, _height: u32, _mobile: bool) -> Result<(), CdpError> {
+        Ok(())
+    }
+
+    fn capture_screenshot_base64(&self) -> Result<String, CdpError> {
+        Ok(String::new())
+    }
+
+    fn eval_json(&self, _expression: &str) -> Result<serde_json::Value, CdpError> {
+        Ok(serde_json::json!({}))
+    }
+
+    fn enable_console_capture(&mut self) -> Result<(), CdpError> {
+        Ok(())
+    }
+
+    fn collect_console_errors(&self) -> Result<Vec<String>, CdpError> {
+        Ok(Vec::new())
+    }
 }
 
 /// Deterministic in-memory `CdpTransport` for unit and integration testing.
@@ -1043,6 +1063,54 @@ mod ws_transport {
                 }
             }
             self.cached_title.lock().ok().and_then(|g| g.clone())
+        }
+
+        fn set_viewport(&mut self, width: u32, height: u32, mobile: bool) -> Result<(), CdpError> {
+            self.send_command(
+                "Emulation.setDeviceMetricsOverride",
+                json!({
+                    "width": width,
+                    "height": height,
+                    "deviceScaleFactor": 1,
+                    "mobile": mobile,
+                }),
+            )?;
+            Ok(())
+        }
+
+        fn capture_screenshot_base64(&self) -> Result<String, CdpError> {
+            let res = self.send_command("Page.captureScreenshot", json!({ "format": "png" }))?;
+            Ok(res
+                .get("data")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string())
+        }
+
+        fn eval_json(&self, expression: &str) -> Result<serde_json::Value, CdpError> {
+            self.evaluate_value(expression)
+        }
+
+        fn enable_console_capture(&mut self) -> Result<(), CdpError> {
+            let _ = self.send_command("Runtime.enable", json!({}));
+            let _ = self.send_command("Log.enable", json!({}));
+            let _ = self.evaluate_value(
+                "(function(){ if (!window.__pctxErrors) { window.__pctxErrors = []; const orig = console.error; console.error = function(...a){ window.__pctxErrors.push(a.map(String).join(' ')); return orig.apply(this, a); }; window.addEventListener('error', (e) => window.__pctxErrors.push(String(e.message || e.error))); window.addEventListener('unhandledrejection', (e) => window.__pctxErrors.push(String(e.reason))); } return true; })()",
+            );
+            Ok(())
+        }
+
+        fn collect_console_errors(&self) -> Result<Vec<String>, CdpError> {
+            let val = self
+                .evaluate_value("Array.isArray(window.__pctxErrors) ? window.__pctxErrors : []")?;
+            Ok(val
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default())
         }
     }
 }
