@@ -58,3 +58,21 @@ Apenas **2 geometrias de palco válidas** em Heroes e capítulos pinados:
 - **Responsividade mobile (`<= 768px`):**
   - Empilhar visual acima da copy, sem cortar o produto e com **`min-height: 48px`** em botões, CTAs e abas segmentadas.
 - **Imagens geradas/reais:** usar `loading="eager"` apenas no Hero shot e `loading="lazy"` + `decoding="async"` nas seções seguintes; definir `width`/`height` ou `aspect-ratio` para zero layout shift (CLS).
+
+---
+
+## E. Fluxo Oficial com `pctx Studio` (Asset Lab & Rigs Pré-Calibrados)
+
+Em projetos **Tier 2**, **Tier 3** ou **Modo Híbrido**, opere o pipeline local do `pctx Studio` em vez de reescrever motores visuais do zero:
+
+1. **Fase 1 — Diagnóstico e Scaffolding:**
+   - Execute `pctx studio doctor` (confere GPU/VRAM, Python venv, FFmpeg, Blender e ComfyUI local).
+   - Execute `pctx studio init <dir> [--preset flagship|product-3d|editorial]` para gerar `shotlist.json`, `studio.config.json` e copiar os rigs oficiais em `<dir>/studio/rigs/`.
+   - Preencha `shotlist.json` e `studio.config.json` antes de implementar as telas.
+2. **Processamento Local de Keyframes & Vídeo:**
+   - Gere keyframes em estúdio com **Nano Banana 3** (fundo uniforme de alto contraste e **20% de margem** nas bordas).
+   - Passe obrigatoriamente por `pctx studio cutout <in> --out <out>` + `pctx studio depth <in> --out <out>` (para alimentar `LayeredStageRig` e `DepthParallaxRig`) ou `pctx studio slice-video <video.mp4> --out-dir <dir>` (para `ScrollSequenceRig`).
+   - Gere variantes responsivas com `pctx studio optimize <in> --out-dir <dir>`.
+3. **Reúso Obrigatório dos Rigs Oficiais (`studio/rigs/`):**
+   - **Nunca** reescreva do zero o parallax 2.5D, o player de sequência em `<canvas>`, a transição sequencial de capítulos ou o `count-up`. Importe e configure `LayeredStageRig.js`, `DepthParallaxRig.js`, `ScrollSequenceRig.js`, `SceneTransitionRig.js` (`safeCountUp`), `Studio3DRig.js` (exclusivamente para `.glb`/`.gltf` reais) e `director-bridge.js`.
+
