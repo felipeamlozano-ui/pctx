@@ -252,6 +252,13 @@ enum BrowserCommand {
         #[arg(long)]
         title: Option<String>,
     },
+    AuditVisual {
+        url: String,
+        #[arg(long = "out-dir")]
+        out_dir: PathBuf,
+        #[arg(long = "cdp-url")]
+        cdp_url: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -712,6 +719,27 @@ fn main() {
                     max_tokens,
                 );
                 println!("{}", serde_json::to_string_pretty(&snap).expect("json"));
+            }
+            BrowserCommand::AuditVisual {
+                url,
+                out_dir,
+                cdp_url,
+            } => {
+                let endpoint =
+                    cdp_url.unwrap_or_else(|| pctx_browser::CdpConfig::from_env().cdp_url);
+                let viewports = pctx_browser::AuditViewport::defaults();
+                match pctx_browser::run_visual_audit(&endpoint, &url, &out_dir, &viewports) {
+                    Ok(report) => {
+                        println!("{}", serde_json::to_string_pretty(&report).expect("json"));
+                        if !report.passed {
+                            std::process::exit(1);
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("pctx browser audit-visual error: {e}");
+                        std::process::exit(1);
+                    }
+                }
             }
         },
         Command::Sidecar { sub } => {

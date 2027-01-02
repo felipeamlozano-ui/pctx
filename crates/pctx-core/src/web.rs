@@ -52,6 +52,7 @@ struct AppState {
     paused: Arc<AtomicBool>,
     transcript_tail_cache: TranscriptTailCache,
     studio_jobs: pctx_studio::jobs::StudioJobQueue,
+    studio_preview_root: Arc<RwLock<Option<PathBuf>>>,
 }
 
 fn new_app_state(workspace: PathBuf, rules_dir: PathBuf, session_token: String) -> Arc<AppState> {
@@ -63,6 +64,7 @@ fn new_app_state(workspace: PathBuf, rules_dir: PathBuf, session_token: String) 
         paused: Arc::new(AtomicBool::new(false)),
         transcript_tail_cache: Arc::new(Mutex::new(HashMap::new())),
         studio_jobs: pctx_studio::jobs::StudioJobQueue::new(studio_tx),
+        studio_preview_root: Arc::new(RwLock::new(None)),
     })
 }
 
@@ -262,6 +264,17 @@ fn build_router(state: Arc<AppState>) -> Router {
             get(get_studio_jobs).post(post_studio_job),
         )
         .route("/api/studio/jobs/{id}", get(get_studio_job_by_id))
+        .route("/api/studio/project/open", post(post_studio_project_open))
+        .route(
+            "/api/studio/project/config",
+            axum::routing::put(put_studio_project_config),
+        )
+        .route(
+            "/api/studio/project/shotlist",
+            axum::routing::put(put_studio_project_shotlist),
+        )
+        .route("/api/studio/audit-visual", post(post_studio_audit_visual))
+        .route("/studio-preview/{*path}", get(get_studio_preview))
         .route("/ws/telemetry", get(ws_telemetry))
         .route("/api/handoff", post(post_handoff))
         .route("/api/run", post(post_run))
@@ -1281,6 +1294,346 @@ async fn post_studio_job(
             .into_response(),
         Err(err) => (
             StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct StudioOpenRequest {
+    project_dir: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct StudioConfigSaveRequest {
+    #[serde(default)]
+    project_dir: Option<String>,
+    config: pctx_studio::schema::StudioConfig,
+}
+
+#[derive(Debug, Deserialize)]
+struct StudioShotlistSaveRequest {
+    #[serde(default)]
+    project_dir: Option<String>,
+    shotlist: pctx_studio::schema::Shotlist,
+}
+
+fn studio_mime_for(path: &Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("html") | Some("htm") => "text/html; charset=utf-8",
+        Some("js") | Some("mjs") => "application/javascript; charset=utf-8",
+        Some("css") => "text/css; charset=utf-8",
+        Some("json") => "application/json; charset=utf-8",
+        Some("svg") => "image/svg+xml",
+        Some("png") => "image/png",
+        Some("jpg") | Some("jpeg") => "image/jpeg",
+        Some("webp") => "image/webp",
+        Some("avif") => "image/avif",
+        Some("woff2") => "font/woff2",
+        Some("woff") => "font/woff",
+        Some("glb") => "model/gltf-binary",
+        Some("gltf") => "model/gltf+json",
+        Some("mp4") => "video/mp4",
+        Some("webm") => "video/webm",
+        _ => "application/octet-stream",
+    }
+}
+
+fn is_allowed_studio_root(st: &AppState, candidate: &Path) -> bool {
+    let Ok(canon) = fs::canonicalize(candidate) else {
+        return false;
+    };
+    if let Some(name) = canon.file_name().and_then(|n| n.to_str()) {
+        if canon.starts_with(std::env::temp_dir()) && name.starts_with("pctx-") {
+            return true;
+        }
+    }
+    if canon.starts_with("/tmp/pctx-") {
+        return true;
+    }
+    let ws = st.workspace.read().map(|g| g.clone()).unwrap_or_default();
+    if let Ok(ws_canon) = fs::canonicalize(&ws) {
+        if canon.starts_with(&ws_canon) {
+            return true;
+        }
+        let policy = Policy::load_for_workspace(&ws);
+        for root in policy.acl.allowed_roots {
+            let p = PathBuf::from(root);
+            let full = if p.is_absolute() { p } else { ws_canon.join(p) };
+            if let Ok(r_canon) = fs::canonicalize(full) {
+                if canon.starts_with(&r_canon) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn resolve_studio_project_dir(
+    st: &AppState,
+    explicit: Option<&str>,
+) -> std::result::Result<PathBuf, (StatusCode, String)> {
+    if let Some(raw) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        let p = PathBuf::from(raw);
+        let canon = fs::canonicalize(&p).map_err(|_| {
+            (
+                StatusCode::BAD_REQUEST,
+                format!("project_dir not found: {raw}"),
+            )
+        })?;
+        if !canon.is_dir() {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "project_dir must be a directory".into(),
+            ));
+        }
+        if !is_allowed_studio_root(st, &canon) {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "project_dir is outside allowed_roots and /tmp/pctx-*".into(),
+            ));
+        }
+        return Ok(canon);
+    }
+    st.studio_preview_root
+        .read()
+        .ok()
+        .and_then(|g| g.clone())
+        .ok_or_else(|| {
+            (
+                StatusCode::BAD_REQUEST,
+                "no active studio project open".into(),
+            )
+        })
+}
+
+fn list_studio_assets(dir: &Path) -> Vec<serde_json::Value> {
+    let assets_dir = dir.join("assets");
+    let Ok(rd) = fs::read_dir(assets_dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in rd.flatten() {
+        let path = entry.path();
+        if path.is_file() {
+            if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                let bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                out.push(serde_json::json!({
+                    "name": name,
+                    "path": format!("assets/{name}"),
+                    "bytes": bytes,
+                    "url": format!("/studio-preview/assets/{name}"),
+                }));
+            }
+        }
+    }
+    out.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+    out
+}
+
+async fn post_studio_project_open(
+    State(st): State<Arc<AppState>>,
+    Json(req): Json<StudioOpenRequest>,
+) -> Response {
+    let canon = match resolve_studio_project_dir(&st, Some(&req.project_dir)) {
+        Ok(p) => p,
+        Err((code, msg)) => {
+            return (code, Json(serde_json::json!({ "ok": false, "error": msg }))).into_response();
+        }
+    };
+    if let Ok(mut guard) = st.studio_preview_root.write() {
+        *guard = Some(canon.clone());
+    }
+    let shotlist = pctx_studio::schema::Shotlist::load(&canon.join("shotlist.json")).ok();
+    let config = pctx_studio::schema::StudioConfig::load(&canon.join("studio.config.json")).ok();
+    let assets = list_studio_assets(&canon);
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "ok": true,
+            "project_dir": canon.display().to_string(),
+            "preview_url": "/studio-preview/index.html",
+            "shotlist": shotlist,
+            "config": config,
+            "assets": assets,
+        })),
+    )
+        .into_response()
+}
+
+async fn put_studio_project_config(
+    State(st): State<Arc<AppState>>,
+    Json(req): Json<StudioConfigSaveRequest>,
+) -> Response {
+    let canon = match resolve_studio_project_dir(&st, req.project_dir.as_deref()) {
+        Ok(p) => p,
+        Err((code, msg)) => {
+            return (code, Json(serde_json::json!({ "ok": false, "error": msg }))).into_response();
+        }
+    };
+    if let Err(err) = req.config.validate() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": err.to_string() })),
+        )
+            .into_response();
+    }
+    let target = canon.join("studio.config.json");
+    let json_text = match serde_json::to_string_pretty(&req.config) {
+        Ok(s) => s,
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "ok": false, "error": err.to_string() })),
+            )
+                .into_response();
+        }
+    };
+    if let Err(err) = atomic_write_file(&target, &json_text) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "ok": false, "error": err.to_string() })),
+        )
+            .into_response();
+    }
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({ "ok": true, "path": target.display().to_string(), "config": req.config })),
+    )
+        .into_response()
+}
+
+async fn put_studio_project_shotlist(
+    State(st): State<Arc<AppState>>,
+    Json(req): Json<StudioShotlistSaveRequest>,
+) -> Response {
+    let canon = match resolve_studio_project_dir(&st, req.project_dir.as_deref()) {
+        Ok(p) => p,
+        Err((code, msg)) => {
+            return (code, Json(serde_json::json!({ "ok": false, "error": msg }))).into_response();
+        }
+    };
+    if let Err(err) = req.shotlist.validate() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": err.to_string() })),
+        )
+            .into_response();
+    }
+    let target = canon.join("shotlist.json");
+    let json_text = match serde_json::to_string_pretty(&req.shotlist) {
+        Ok(s) => s,
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "ok": false, "error": err.to_string() })),
+            )
+                .into_response();
+        }
+    };
+    if let Err(err) = atomic_write_file(&target, &json_text) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "ok": false, "error": err.to_string() })),
+        )
+            .into_response();
+    }
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({ "ok": true, "path": target.display().to_string(), "shotlist": req.shotlist })),
+    )
+        .into_response()
+}
+
+async fn get_studio_preview(
+    State(st): State<Arc<AppState>>,
+    AxumPath(rel): AxumPath<String>,
+) -> Response {
+    let Some(root) = st.studio_preview_root.read().ok().and_then(|g| g.clone()) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "ok": false, "error": "no studio preview project open" })),
+        )
+            .into_response();
+    };
+    // Reject obvious traversal tokens upfront.
+    if rel.contains("..") || rel.contains('\\') || rel.starts_with('/') {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "ok": false, "error": "path traversal blocked" })),
+        )
+            .into_response();
+    }
+    let candidate = if rel.is_empty() {
+        root.join("index.html")
+    } else {
+        root.join(&rel)
+    };
+    let Ok(root_canon) = fs::canonicalize(&root) else {
+        return (StatusCode::NOT_FOUND, "preview root unavailable").into_response();
+    };
+    let Ok(file_canon) = fs::canonicalize(&candidate) else {
+        return (StatusCode::NOT_FOUND, "file not found").into_response();
+    };
+    if !file_canon.starts_with(&root_canon) || !file_canon.is_file() {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "ok": false, "error": "forbidden path" })),
+        )
+            .into_response();
+    }
+    let Ok(bytes) = fs::read(&file_canon) else {
+        return (StatusCode::INTERNAL_SERVER_ERROR, "failed to read file").into_response();
+    };
+    let mime = studio_mime_for(&file_canon);
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, mime),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        bytes,
+    )
+        .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct StudioAuditRequest {
+    url: String,
+    out_dir: String,
+    #[serde(default)]
+    cdp_url: Option<String>,
+}
+
+async fn post_studio_audit_visual(Json(req): Json<StudioAuditRequest>) -> Response {
+    let endpoint = req
+        .cdp_url
+        .unwrap_or_else(|| pctx_browser::CdpConfig::from_env().cdp_url);
+    let url = req.url;
+    let out_dir = PathBuf::from(req.out_dir);
+    let viewports = pctx_browser::AuditViewport::defaults();
+    let res = tokio::task::spawn_blocking(move || {
+        pctx_browser::run_visual_audit(&endpoint, &url, &out_dir, &viewports)
+    })
+    .await;
+    match res {
+        Ok(Ok(report)) => {
+            (StatusCode::OK, Json(serde_json::to_value(report).unwrap())).into_response()
+        }
+        Ok(Err(err)) => (
+            StatusCode::BAD_GATEWAY,
+            Json(serde_json::json!({ "ok": false, "error": err.to_string() })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({ "ok": false, "error": err.to_string() })),
         )
             .into_response(),
@@ -3026,6 +3379,119 @@ mod tests {
         )
         .await;
         assert_eq!(status_code(&r_one), 200);
+
+        server.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn studio_preview_blocks_traversal_and_config_persists() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("pctx-studio-preview-{nanos}"));
+        fs::create_dir_all(&dir).unwrap();
+        pctx_studio::rigs::scaffold_project(&dir, "flagship").unwrap();
+        fs::write(dir.join("index.html"), "<h1>Studio Preview</h1>").unwrap();
+
+        let rules_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../rules");
+        let token = "tok-preview-test";
+        let state = new_app_state(dir.clone(), rules_dir, token.to_string());
+        let app = build_router(state);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        async fn send_http(addr: std::net::SocketAddr, req: &str) -> String {
+            let mut stream = TcpStream::connect(addr).await.unwrap();
+            stream.write_all(req.as_bytes()).await.unwrap();
+            let mut resp = String::new();
+            stream.read_to_string(&mut resp).await.unwrap();
+            resp
+        }
+
+        // Open project
+        let open_body = serde_json::json!({ "project_dir": dir.to_string_lossy() }).to_string();
+        let r_open = send_http(
+            addr,
+            &format!(
+                "POST /api/studio/project/open HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Pctx-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{open_body}",
+                open_body.len()
+            ),
+        )
+        .await;
+        assert_eq!(status_code(&r_open), 200);
+        assert!(http_body(&r_open).contains("/studio-preview/index.html"));
+
+        // Serve index.html with no-store
+        let r_idx = send_http(
+            addr,
+            "GET /studio-preview/index.html HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(status_code(&r_idx), 200);
+        assert!(r_idx
+            .to_ascii_lowercase()
+            .contains("cache-control: no-store"));
+        assert!(http_body(&r_idx).contains("Studio Preview"));
+
+        // Serve ES module JS with application/javascript MIME type
+        let r_js = send_http(
+            addr,
+            "GET /studio-preview/studio/rigs/director-bridge.js HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(status_code(&r_js), 200);
+        assert!(r_js.to_ascii_lowercase().contains("application/javascript"));
+
+        // Traversal blocked -> 403 or 400
+        let r_trav = send_http(
+            addr,
+            "GET /studio-preview/..%2F..%2Fetc%2Fpasswd HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        let trav_code = status_code(&r_trav);
+        assert!(
+            trav_code == 403 || trav_code == 400,
+            "unexpected code {trav_code}: {r_trav}"
+        );
+
+        // PUT /api/studio/project/config without token -> 403
+        let mut cfg =
+            pctx_studio::schema::StudioConfig::load(&dir.join("studio.config.json")).unwrap();
+        cfg.film_grain_opacity = 0.05;
+        let cfg_body = serde_json::json!({
+            "project_dir": dir.to_string_lossy(),
+            "config": cfg,
+        })
+        .to_string();
+        let r_unauth = send_http(
+            addr,
+            &format!(
+                "PUT /api/studio/project/config HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{cfg_body}",
+                cfg_body.len()
+            ),
+        )
+        .await;
+        assert_eq!(status_code(&r_unauth), 403);
+
+        // PUT with token -> 200 and persisted
+        let r_put = send_http(
+            addr,
+            &format!(
+                "PUT /api/studio/project/config HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Pctx-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{cfg_body}",
+                cfg_body.len()
+            ),
+        )
+        .await;
+        assert_eq!(status_code(&r_put), 200);
+        let reloaded =
+            pctx_studio::schema::StudioConfig::load(&dir.join("studio.config.json")).unwrap();
+        assert!((reloaded.film_grain_opacity - 0.05).abs() < 1e-6);
 
         server.abort();
         let _ = fs::remove_dir_all(&dir);

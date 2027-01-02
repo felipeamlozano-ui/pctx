@@ -118,7 +118,7 @@ pub fn tool_schemas(profile: McpProfile) -> Value {
         return json!([
             {"name":"pctx_code","description":"Recall,skeleton,expand,graph.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["recall","skeleton","expand","callers","callees","impact","tests"]},"workspace":s,"query":s,"target":s,"path":s,"start_line":i,"max_lines":i},"required":["action"]}},
             {"name":"pctx_swarm","description":"Swarm & blackboard.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["plan","slice","publish","sync","merge","status"]},"workspace":s,"key":s,"value":s,"since_seq":i,"namespace":s},"required":["action"]}},
-            {"name":"pctx_browser","description":"DOM inspect,playbook,recipe.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["inspect","run_playbook","run_recipe","save_recipe"]},"workspace":s,"url":s,"cdp_url":s,"playbook":{"type":"object"},"recipe":s,"max_tokens":i},"required":["action"]}},
+            {"name":"pctx_browser","description":"DOM inspect,playbook,recipe,audit.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["inspect","run_playbook","run_recipe","save_recipe","audit_visual"]},"workspace":s,"url":s,"cdp_url":s,"out_dir":s,"playbook":{"type":"object"},"recipe":s,"max_tokens":i},"required":["action"]}},
             {"name":"pctx_vault","description":"Board,tasks,brief,checkpoint,remember.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["board","task_update","brief","checkpoint","remember"]},"workspace":s,"role":s,"task_id":s,"done":b,"summary":s},"required":["action","workspace"]}},
             {"name":"pctx_skill","description":"List/match/get skill (lazy).","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["list","match","get"]},"workspace":s,"prompt":s,"id":s,"ref":s,"full":b},"required":["action"]}},
             {"name":"pctx_handoff","description":"Health(N*) & handoff.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["health","compile"]},"workspace":s,"next_step":s,"max_tokens":i,"t_used":i}}},
@@ -1232,6 +1232,35 @@ pub fn dispatch_tool(name: &str, args: &Value, default_ws: &Path, rules_dir: &Pa
         "pctx_browser" => {
             let action = args.get("action").and_then(Value::as_str).unwrap_or("");
             match action {
+                "audit_visual" => {
+                    let Some(url) = args
+                        .get("url")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    else {
+                        return text_result("error: pctx_browser audit_visual requires 'url'");
+                    };
+                    let out_dir = args
+                        .get("out_dir")
+                        .and_then(Value::as_str)
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| ws.join(".pctx").join("captures"));
+                    let cdp_url = args
+                        .get("cdp_url")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                        .unwrap_or_else(|| CdpConfig::from_env().cdp_url);
+                    let viewports = pctx_browser::AuditViewport::defaults();
+                    match pctx_browser::run_visual_audit(&cdp_url, url, &out_dir, &viewports) {
+                        Ok(report) => {
+                            text_result(&serde_json::to_string_pretty(&report).unwrap_or_default())
+                        }
+                        Err(e) => {
+                            text_result(&format!("error: pctx_browser audit_visual failed: {e}"))
+                        }
+                    }
+                }
                 "save_recipe" => {
                     let Some(name) = args
                         .get("recipe")
