@@ -49,3 +49,9 @@ Configured globally or per-workspace (`.pctx/policy.toml`):
 - `pctx daemon [--port 4200]` — Start the local v4 control-panel daemon (session token stored at `~/.pctx/daemon.token`, `%USERPROFILE%\.pctx\daemon.token` on Windows).
 - `pctx browser prune <json_file> [--max-tokens N] [--url URL] [--title TITLE]` — Prune an exported AX/DOM JSON snapshot to a token budget.
 - `pctx sidecar` — Companion sidecar crate (`crates/pctx-sidecar`) used by `pctx probe` and runtime helpers.
+
+## On-Demand Skills (Lazy-Loaded)
+
+- `ui-design` — Activate only for UI, visual design, front-end, landing pages, dashboards, mobile apps, design systems, or animations.
+- Load: `pctx skill get ui-design` (or `pctx_skill(action="get", id="ui-design")`); selective refs via `--ref foundations|archetypes|motion-and-scroll|checklists`.
+

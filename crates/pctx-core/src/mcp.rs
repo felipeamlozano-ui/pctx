@@ -120,7 +120,7 @@ pub fn tool_schemas(profile: McpProfile) -> Value {
             {"name":"pctx_swarm","description":"Swarm & blackboard.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["plan","slice","publish","sync","merge","status"]},"workspace":s,"key":s,"value":s,"since_seq":i,"namespace":s},"required":["action"]}},
             {"name":"pctx_browser","description":"DOM inspect,playbook,recipe.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["inspect","run_playbook","run_recipe","save_recipe"]},"workspace":s,"url":s,"cdp_url":s,"playbook":{"type":"object"},"recipe":s,"max_tokens":i},"required":["action"]}},
             {"name":"pctx_vault","description":"Board,tasks,brief,checkpoint,remember.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["board","task_update","brief","checkpoint","remember"]},"workspace":s,"role":s,"task_id":s,"done":b,"summary":s},"required":["action","workspace"]}},
-            {"name":"pctx_skill","description":"Match/get vault skill.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["match","get"]},"workspace":s,"prompt":s,"id":s,"full":b},"required":["action","workspace"]}},
+            {"name":"pctx_skill","description":"List/match/get skill (lazy).","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["list","match","get"]},"workspace":s,"prompt":s,"id":s,"ref":s,"full":b},"required":["action"]}},
             {"name":"pctx_handoff","description":"Health(N*) & handoff.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["health","compile"]},"workspace":s,"next_step":s,"max_tokens":i,"t_used":i}}},
             {"name":"pctx_log","description":"Fold log / diff summary.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["fold","diff_summary"]},"text":s,"passed":b},"required":["action","text"]}},
             {"name":"pctx_policy","description":"Policy status/explain.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["status","explain"]},"workspace":s},"required":["action"]}}
@@ -439,28 +439,80 @@ pub fn dispatch_tool(name: &str, args: &Value, default_ws: &Path, rules_dir: &Pa
             }
         }
         "pctx_skill_match" => {
-            let ws = match require_valid_workspace(args) {
-                Ok(p) => p,
-                Err(msg) => return text_result(&msg),
-            };
             let prompt = args.get("prompt").and_then(Value::as_str).unwrap_or("");
             let k = args.get("k").and_then(Value::as_u64).unwrap_or(3) as usize;
             let full = args.get("full").and_then(Value::as_bool).unwrap_or(false);
-            let vdir = resolve_vault_dir(None);
-            let project = resolve_project(&vdir, &ws, args.get("project").and_then(Value::as_str));
-            match BrainStore::open_readonly(&ws).and_then(|s| {
-                skill_match_for_project(s.conn(), &vdir, prompt, Some(&project), k, full)
-            }) {
-                Ok(hits) => text_result(&serde_json::to_string_pretty(&hits).unwrap_or_default()),
-                Err(e) => text_result(&format!("error: {e}")),
+            let builtin_hits = crate::skills::match_builtin_skills(prompt);
+            let ws_res = require_valid_workspace(args);
+            let vault_hits = match ws_res {
+                Ok(ref ws) => {
+                    let vdir = resolve_vault_dir(None);
+                    let project =
+                        resolve_project(&vdir, ws, args.get("project").and_then(Value::as_str));
+                    BrainStore::open_readonly(ws)
+                        .and_then(|s| {
+                            skill_match_for_project(
+                                s.conn(),
+                                &vdir,
+                                prompt,
+                                Some(&project),
+                                k,
+                                full,
+                            )
+                        })
+                        .ok()
+                }
+                Err(_) => None,
+            };
+            if !builtin_hits.is_empty() && vault_hits.as_ref().is_none_or(|v| v.is_empty()) {
+                return text_result(
+                    &serde_json::to_string_pretty(&json!({
+                        "builtin": builtin_hits,
+                        "vault": []
+                    }))
+                    .unwrap_or_default(),
+                );
+            }
+            match (ws_res, vault_hits) {
+                (_, Some(hits)) if builtin_hits.is_empty() => {
+                    text_result(&serde_json::to_string_pretty(&hits).unwrap_or_default())
+                }
+                (_, Some(hits)) => text_result(
+                    &serde_json::to_string_pretty(&json!({
+                        "builtin": builtin_hits,
+                        "vault": hits
+                    }))
+                    .unwrap_or_default(),
+                ),
+                (Err(msg), None) => text_result(&msg),
+                (Ok(_), None) => text_result(
+                    &serde_json::to_string_pretty(&json!({
+                        "builtin": builtin_hits,
+                        "vault": []
+                    }))
+                    .unwrap_or_default(),
+                ),
             }
         }
         "pctx_skill_get" => {
+            let id = args.get("id").and_then(Value::as_str).unwrap_or("");
+            let ref_name = args.get("ref").and_then(Value::as_str);
+            if let Some(skill) = crate::skills::find_builtin_skill(id) {
+                if let Some(rname) = ref_name.filter(|s| !s.trim().is_empty()) {
+                    return match crate::skills::find_builtin_reference(skill.id, rname) {
+                        Some(r) => text_result(r.content),
+                        None => text_result(&format!(
+                            "error: reference '{rname}' not found in skill '{}'",
+                            skill.id
+                        )),
+                    };
+                }
+                return text_result(skill.skill_md);
+            }
             let ws = match require_valid_workspace(args) {
                 Ok(p) => p,
                 Err(msg) => return text_result(&msg),
             };
-            let id = args.get("id").and_then(Value::as_str).unwrap_or("");
             let vdir = resolve_vault_dir(None);
             match BrainStore::open_readonly(&ws).and_then(|s| skill_get(s.conn(), &vdir, id)) {
                 Ok(hit) => text_result(&serde_json::to_string_pretty(&hit).unwrap_or_default()),
@@ -1563,6 +1615,10 @@ pub fn dispatch_tool(name: &str, args: &Value, default_ws: &Path, rules_dir: &Pa
         "pctx_skill" => {
             let action = args.get("action").and_then(Value::as_str).unwrap_or("");
             match action {
+                "list" => text_result(
+                    &serde_json::to_string_pretty(&crate::skills::builtin_skill_metadata())
+                        .unwrap_or_default(),
+                ),
                 "match" => dispatch_tool("pctx_skill_match", args, default_ws, rules_dir),
                 "get" => dispatch_tool("pctx_skill_get", args, default_ws, rules_dir),
                 _ => text_result(&format!("error: unknown pctx_skill action '{action}'")),

@@ -169,6 +169,20 @@ enum Command {
         #[command(subcommand)]
         sub: SidecarCommand,
     },
+    Skill {
+        #[command(subcommand)]
+        sub: SkillCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum SkillCommand {
+    List,
+    Get {
+        id: String,
+        #[arg(long = "ref")]
+        reference: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -737,6 +751,32 @@ fn main() {
                 }
             }
         }
+        Command::Skill { sub } => match sub {
+            SkillCommand::List => {
+                println!("{}", pctx_core::skills::format_builtin_skill_index());
+            }
+            SkillCommand::Get { id, reference } => {
+                if let Some(ref_name) = reference {
+                    match pctx_core::skills::find_builtin_reference(&id, &ref_name) {
+                        Some(r) => print!("{}", r.content),
+                        None => {
+                            eprintln!(
+                                "pctx skill error: reference '{ref_name}' not found in skill '{id}'"
+                            );
+                            std::process::exit(1);
+                        }
+                    }
+                } else {
+                    match pctx_core::skills::find_builtin_skill(&id) {
+                        Some(s) => print!("{}", s.skill_md),
+                        None => {
+                            eprintln!("pctx skill error: unknown built-in skill '{id}'");
+                            std::process::exit(1);
+                        }
+                    }
+                }
+            }
+        },
     }
 }
 

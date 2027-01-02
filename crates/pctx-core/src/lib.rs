@@ -7,6 +7,7 @@ pub mod mcp;
 pub mod paths;
 pub mod policy;
 pub mod rules;
+pub mod skills;
 pub mod stages;
 pub mod swarm;
 pub mod types;

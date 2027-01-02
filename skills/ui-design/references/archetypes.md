@@ -1,0 +1,16 @@
+# Arquétipos Visuais (Camada 2 — `archetypes`)
+
+Escolha **1 único arquétipo** coerente com o domínio do projeto. **Nunca misture estilos conflitantes** na mesma interface.
+
+---
+
+| # | Arquétipo | Referências | Uso Ideal | Características-Chave & Restrições |
+| :--- | :--- | :--- | :--- | :--- |
+| **1** | **Dark-First Precision** | Linear, Raycast, Sentry, Resend | DevTools, dashboards técnicos, monitoramento | Fundo quase preto, bordas de `1px` em vez de sombras pesadas, 1 cor de destaque, cores saturadas restritas a status/severidade, triagem *keyboard-first* com dicas de atalho nos botões (`Approve ↵`, `Decline Esc`), alternância de gráficos dentro do mesmo card (Dot Matrix / Área / Barras) e micro-barras de histórico substituindo tabelas pesadas. |
+| **2** | **Swiss / Monochrome Tech** | Vercel, Stripe, Notion | SaaS B2B, fintech, painéis administrativos | Base branca/off-white + grafite/preto, hierarquia por peso e escala tipográfica, tabelas limpas, *progressive disclosure* (resumo primeiro, detalhes sob demanda). |
+| **3** | **Liquid Glass / Spatial UI** | Apple iOS/macOS moderno, visionOS, Dashboards IoT/Mapas | Superfícies imersivas, mapas, painéis espaciais | Superfície principal imersiva (mapa aéreo/foto interativa) + painéis translúcidos com `backdrop-filter: blur` e bordas especulares sutis. **Regra crítica:** vidro apenas em controles e navegação, nunca poluindo leitura de conteúdo, com fallback de contraste/opacidade. |
+| **4** | **Expressive Consumer / Tactile** | Material 3 Expressive, Duolingo, Spotify, Airbnb | Apps mobile B2C, hábitos, educação | Tipografia expressiva, física de mola (*springs*), morphing de formas, bottom sheets, onboarding que leva rápido à ação principal. |
+| **5** | **Soft Bento Modular** | Portais modernos, analytics leve | Portais, SaaS leve, painéis de analytics/estudo | Canvas off-white + cards branco puro, barra de navegação superior em pílula escura segmentada, grid assimétrico quebrando a monotonia com **1 único card de cor sólida vibrante** para a ação primária e micro-elevação no hover (`y: -5`). |
+| **6** | **Editorial & Scrollytelling / 3D** | Portfólios autorais, lançamentos cinematográficos | Portfólios autorais, lançamentos, sites de marca | Contraste extremo de escala (serifada expressiva + itálico dramático + índices `01`, `02`), fotografia P&B/full-bleed em camadas, rodapé monumental *edge-to-edge*. **Restrição:** nunca usar em ferramentas de produtividade diária. |
+| **7** | **Industrial / Hardware Dark** | Teenage Engineering, Nothing, Watch Ultra | Utilitários, fitness/saúde, IoT, micro-widgets, foco | Preto puro (`#000`) + cards carvão (`#141414–#1C1C1C`), tipografia geométrica + mono, 1 cor de sinalização (laranja-sinal ou verde-limão), 1 métrica/ação principal por widget com affordance tátil. |
+| **8** | **Dynamic Brand-Forward (Asset-First)** | E-commerce DTC, alimentos/bebidas, cardápios interativos | E-commerce DTC, alimentos/bebidas, produtos físicos | Paleta reativa que acompanha o item selecionado, tipografia display condensada gigante atrás do recorte do produto, barra inferior flutuante em cápsula (mobile), configuradores táteis inline (pílulas + steppers `- 1 +`) e adição ao carrinho em 1 toque. |

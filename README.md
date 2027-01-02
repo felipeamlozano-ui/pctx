@@ -126,5 +126,22 @@ cd pctx
 
 Persistência Mini-LSP em `.pctx/brain.db`: `graph_files`, `graph_symbols`, `graph_imports`, `graph_calls`, `graph_edges` (FK `ON DELETE CASCADE`).
 
+## Skills Sob Demanda (Progressive Disclosure / Zero-Bloat)
+
+O `pctx` mantém skills especializadas em **3 camadas** para não inflar o contexto padrão:
+
+1. **Camada 0 (Núcleo):** apenas um ponteiro mínimo (gatilho + comando) em `skills/pctx/SKILL.md`.
+2. **Camada 1 (`SKILL.md`):** carregada sob demanda via `pctx skill get <id>` ou `pctx_skill(action="get", id="<id>")`.
+3. **Camada 2 (`references/*.md`):** carregada seletivamente via `--ref <modulo>` ou `ref: "<modulo>"`.
+
+```bash
+pctx skill list                                      # índice compacto (Camada 0)
+pctx skill get ui-design                             # SKILL.md completo (Camada 1)
+pctx skill get ui-design --ref archetypes            # apenas 1 referência (Camada 2)
+pctx skill get ui-design --ref motion-and-scroll     # foundations | archetypes | motion-and-scroll | checklists
+```
+
+Skill embutida disponível: **`ui-design`** (ativada somente para tarefas de UI, design visual, front-end, landing pages, dashboards, apps mobile, design systems ou animações).
+
 ## Licença
 MIT
